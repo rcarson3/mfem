@@ -494,6 +494,54 @@ TEST_CASE("Batched Linear Algebra",
    }
 }
 
+TEST_CASE("Batched matrix-vector products",
+          "[DenseMatrix][GPU]")
+{
+   auto backend = GENERATE(BatchedLinAlg::NATIVE,
+                           BatchedLinAlg::GPU_BLAS,
+                           BatchedLinAlg::MAGMA);
+   if (!BatchedLinAlg::IsAvailable(backend)) { return; }
+   // Sizes on both sides of the backends' internal blocking (the host code
+   // works on 64 rows and 4 products at a time).
+   const auto m = GENERATE(1, 3, 7, 64, 70);
+   const auto n = GENERATE(1, 5, 9, 67);
+   const auto beta = GENERATE(0.0, 0.5);
+   const auto op = GENERATE(BatchedLinAlg::Op::N, BatchedLinAlg::Op::T);
+   CAPTURE(backend, m, n, beta, op);
+   const bool tr = (op == BatchedLinAlg::Op::T);
+   const int n_in = tr ? m : n, n_out = tr ? n : m;
+   const int n_mat = 5;
+   const real_t alpha = 1.5;
+
+   DenseTensor A_batch(m, n, n_mat);
+   Vector x_batch(n_in * n_mat), y_batch(n_out * n_mat);
+   x_batch.Randomize(1);
+   y_batch.Randomize(2);
+   Vector A_data(A_batch.Data(), m * n * n_mat);
+   A_data.Randomize(3);
+   Vector y_expected(y_batch);
+   for (int i = 0; i < n_mat; ++i)
+   {
+      Vector x(x_batch.GetData() + i * n_in, n_in);
+      Vector Ax(n_out);
+      if (tr) { A_batch(i).MultTranspose(x, Ax); }
+      else { A_batch(i).Mult(x, Ax); }
+      for (int k = 0; k < n_out; ++k)
+      {
+         real_t &y = y_expected[k + i * n_out];
+         y = alpha * Ax[k] + beta * y;
+      }
+   }
+
+   BatchedLinAlg::Get(backend).AddMult(A_batch, x_batch, y_batch, alpha, beta,
+                                       op);
+   y_batch.HostRead();
+   for (int k = 0; k < y_batch.Size(); ++k)
+   {
+      REQUIRE(y_batch[k] == MFEM_Approx(y_expected[k]));
+   }
+}
+
 #ifdef MFEM_USE_EXCEPTIONS
 namespace
 {

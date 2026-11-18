@@ -61,6 +61,65 @@ void NativeBatchedLinAlg::AddMult(const DenseTensor &A, const Vector &x,
       {
          return;
       }
+      // On the host, each iteration handles a whole matrix, reading A in
+      // memory order so that the inner loops vectorize. For y = A x with
+      // fewer than 4 rows the loop below over output entries is faster.
+      if (!Device::Allows(Backend::DEVICE_MASK) && (tr || m >= 4))
+      {
+         mfem::forall(n_mat, [=] MFEM_HOST_DEVICE (int e)
+         {
+            if (!tr)
+            {
+               // y = A x as a sum of columns, ROWS rows at a time. Each
+               // entry adds the terms in the same order as a dot product.
+               constexpr int ROWS = 64;
+               for (int i0 = 0; i0 < m; i0 += ROWS)
+               {
+                  const int nr = (m - i0 < ROWS) ? m - i0 : ROWS;
+                  real_t dot[ROWS];
+                  for (int i = 0; i < nr; i++) { dot[i] = 0.0; }
+                  for (int j = 0; j < n; j++)
+                  {
+                     const real_t x_j = d_x(j, 0, e);
+                     const real_t *A_j = &d_A(i0, j, e);
+                     for (int i = 0; i < nr; i++) { dot[i] += A_j[i] * x_j; }
+                  }
+                  for (int i = 0; i < nr; i++)
+                  {
+                     real_t &y_i = d_y(i0 + i, 0, e);
+                     y_i = (beta == 0.0) ? alpha * dot[i]
+                                         : alpha * dot[i] + beta * y_i;
+                  }
+               }
+            }
+            else
+            {
+               // y = A^T x as one dot product per column of A, with SUMS
+               // partial sums so that the products need not be added one
+               // after another.
+               constexpr int SUMS = 4;
+               for (int i = 0; i < n; i++)
+               {
+                  const real_t *A_i = &d_A(0, i, e);
+                  const real_t *x_e = &d_x(0, 0, e);
+                  real_t sum[SUMS] = {};
+                  int j = 0;
+                  for (; j + SUMS <= m; j += SUMS)
+                  {
+                     for (int s = 0; s < SUMS; s++)
+                     {
+                        sum[s] += A_i[j + s] * x_e[j + s];
+                     }
+                  }
+                  real_t dot = (sum[0] + sum[1]) + (sum[2] + sum[3]);
+                  for (; j < m; j++) { dot += A_i[j] * x_e[j]; }
+                  real_t &y_i = d_y(i, 0, e);
+                  y_i = (beta == 0.0) ? alpha * dot : alpha * dot + beta * y_i;
+               }
+            }
+         });
+         return;
+      }
       // Otherwise thread over every output entry rather than only over the
       // matrices, so that a GPU has enough parallelism.
       mfem::forall(n_mat * n_out, [=] MFEM_HOST_DEVICE (int idx)
