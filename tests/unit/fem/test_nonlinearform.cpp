@@ -143,7 +143,8 @@ TEST_CASE("ParNonlinearForm full and element assembly of vector gradients",
 {
    const auto order = GENERATE(1, 2);
    const auto ordering = GENERATE(Ordering::byNODES, Ordering::byVDIM);
-   CAPTURE(order, ordering);
+   const bool atomic = GENERATE(false, true);
+   CAPTURE(order, ordering, atomic);
 
    Mesh serial_mesh = Mesh::MakeCartesian3D(3, 3, 3, Element::HEXAHEDRON);
    ParMesh mesh(MPI_COMM_WORLD, serial_mesh);
@@ -163,6 +164,7 @@ TEST_CASE("ParNonlinearForm full and element assembly of vector gradients",
    element.AddDomainIntegrator(new EAVectorConvectionNLFIntegrator);
    full.SetAssemblyLevel(AssemblyLevel::FULL, ElementDofOrdering::NATIVE);
    element.SetAssemblyLevel(AssemblyLevel::ELEMENT, ElementDofOrdering::NATIVE);
+   element.UseAtomicElementSums(atomic);
    legacy.SetEssentialTrueDofs(ess_tdofs);
    full.SetEssentialTrueDofs(ess_tdofs);
    element.SetEssentialTrueDofs(ess_tdofs);

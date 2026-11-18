@@ -13,10 +13,12 @@
 // PABilinearFormExtension and MFBilinearFormExtension.
 
 #include "nonlinearform.hpp"
+#include "restriction.hpp"
 #include "ceed/interface/util.hpp"
 #include "../general/forall.hpp"
 #include "../linalg/densemat.hpp"
 #include "../linalg/batched/batched.hpp"
+#include "../linalg/batched/native_gemv.hpp"
 
 namespace mfem
 {
@@ -207,9 +209,143 @@ void EANonlinearFormExtension::EAGradient::ElementMult(BatchedLinAlg::Op op) con
    BatchedLinAlg::AddMult(A, ext.xe, ext.ye, 1.0, 0.0, op);
 }
 
+// Apply the gradient element by element: gather the element's entries of x,
+// multiply by op(A_e), and add the result into y.
+//
+// On a GPU this runs the native batched gemv kernels with an input that gathers
+// x_e from x (unless MAGMA is the active batched backend). By default the
+// products are stored in the E-vector ye and summed into y by
+// ElementRestriction::MultTranspose, so the result is the same from run to run.
+// With atomic == true the kernels add the products directly into y with atomic
+// additions instead: this skips the E-vector, but the order of the additions,
+// and so the rounding of y, can change from run to run.
+//
+// On the host neither E-vector is used. Elements are visited in order, so every
+// entry of y adds the element contributions in the order
+// ElementRestriction::MultTranspose uses, and the products are those of
+// BatchedLinAlg on the host: the result is the same as that of the unfused
+// path.
+//
+// Returns false when this path does not apply.
+static bool FusedElementMult(const ElementRestriction *er,
+                             const FiniteElementSpace &fes, int ne,
+                             const Vector &ea_data, bool transpose, bool atomic,
+                             const Vector &x, Vector &ye, Vector &y)
+{
+   constexpr int MAX_VDOFS = 384;
+   if (er == nullptr) { return false; }
+   const int nd = fes.GetTypicalFE()->GetDof();
+   const int vd = fes.GetVDim();
+   const int n = nd * vd;
+   const int ndofs = fes.GetNDofs();
+   const bool t = (fes.GetOrdering() == Ordering::byVDIM);
+
+   if (Device::Allows(Backend::CUDA | Backend::HIP | Backend::RAJA_CUDA |
+                      Backend::RAJA_HIP))
+   {
+      namespace bg = internal::batched_gemv;
+      if (n > 128 || BatchedLinAlg::GetActiveBackend() == BatchedLinAlg::MAGMA)
+      {
+         return false;
+      }
+      const bg::GemvRestrictionMap map{er->GatherMap().Read(), nd, ndofs, vd,
+                                       t};
+      // Mult applies A_e^T (Op::T), MultTranspose applies A_e.
+      if (atomic)
+      {
+         y.UseDevice(true);
+         y = 0.0;
+         const bg::GemvRestrictionIO io{map, x.Read(), y.ReadWrite()};
+         return bg::DeviceGemvIO(!transpose, n, n, ne, ea_data.Read(), io);
+      }
+      const bg::GemvGatherIO io{map, x.Read(), ye.Write()};
+      if (!bg::DeviceGemvIO(!transpose, n, n, ne, ea_data.Read(), io))
+      {
+         return false;
+      }
+      er->MultTranspose(ye, y);
+      return true;
+   }
+   if (Device::Allows(Backend::DEVICE_MASK) || n > MAX_VDOFS) { return false; }
+
+   auto d_gm = er->GatherMap().Read();
+   auto d_A = Reshape(ea_data.Read(), n, n, ne);
+   auto d_x = Reshape(x.Read(), t ? vd : ndofs, t ? ndofs : vd);
+   y.UseDevice(true);
+   y = 0.0;
+   auto d_y = Reshape(y.ReadWrite(), t ? vd : ndofs, t ? ndofs : vd);
+
+   mfem::forall(ne, [=] MFEM_HOST_DEVICE (int e)
+   {
+      // Gather: x_e(k + c*nd) is component c of the k-th dof of element e.
+      real_t x_e[MAX_VDOFS], y_e[MAX_VDOFS];
+      for (int k = 0; k < nd; k++)
+      {
+         const int g = d_gm[k + nd*e];
+         const int l = (g >= 0) ? g : -1 - g;
+         const real_t s = (g >= 0) ? 1.0 : -1.0;
+         for (int c = 0; c < vd; c++)
+         {
+            x_e[k + c*nd] = s * d_x(t ? c : l, t ? l : c);
+         }
+      }
+      if (transpose)
+      {
+         // MultTranspose: y_e = A_e x_e as a sum of columns (as in the host
+         // gemv).
+         for (int i = 0; i < n; i++) { y_e[i] = 0.0; }
+         for (int j = 0; j < n; j++)
+         {
+            const real_t x_j = x_e[j];
+            const real_t *A_j = &d_A(0, j, e);
+            for (int i = 0; i < n; i++) { y_e[i] += A_j[i] * x_j; }
+         }
+      }
+      else
+      {
+         // Mult: y_e = A_e^T x_e, one dot product per column with four partial
+         // sums (as in the host gemv).
+         for (int i = 0; i < n; i++)
+         {
+            const real_t *A_i = &d_A(0, i, e);
+            real_t sum[4] = {0.0, 0.0, 0.0, 0.0};
+            int j = 0;
+            for (; j + 4 <= n; j += 4)
+            {
+               for (int s = 0; s < 4; s++)
+               {
+                  sum[s] += A_i[j + s] * x_e[j + s];
+               }
+            }
+            real_t dot = (sum[0] + sum[1]) + (sum[2] + sum[3]);
+            for (; j < n; j++) { dot += A_i[j] * x_e[j]; }
+            y_e[i] = dot;
+         }
+      }
+      // Scatter: add into y in element order.
+      for (int k = 0; k < nd; k++)
+      {
+         const int g = d_gm[k + nd*e];
+         const int l = (g >= 0) ? g : -1 - g;
+         const real_t s = (g >= 0) ? 1.0 : -1.0;
+         for (int c = 0; c < vd; c++)
+         {
+            AtomicAdd(d_y(t ? c : l, t ? l : c), s * y_e[k + c*nd]);
+         }
+      }
+   });
+   return true;
+}
+
 void EANonlinearFormExtension::EAGradient::Mult(const Vector &x, Vector &y) const
 {
    MFEM_PERF_SCOPE("EANonlinearFormExtension::EAGradient::Mult");
+   if (FusedElementMult(dynamic_cast<const ElementRestriction*>(ext.elemR),
+                        ext.fes, ext.ne, ext.ea_data, false,
+                        ext.nlf->GetAtomicElementSums(), x, ext.ye, y))
+   {
+      return;
+   }
    ext.elemR->Mult(x, ext.xe);
    MFEM_PERF_BEGIN("EANonlinearFormExtension::EAGradient::Mult::MatVecMult");
    ElementMult(BatchedLinAlg::Op::T);
@@ -221,6 +357,12 @@ void EANonlinearFormExtension::EAGradient::MultTranspose(const Vector &x,
                                                          Vector &y) const
 {
    MFEM_PERF_SCOPE("EANonlinearFormExtension::EAGradient::MultTranspose");
+   if (FusedElementMult(dynamic_cast<const ElementRestriction*>(ext.elemR),
+                        ext.fes, ext.ne, ext.ea_data, true,
+                        ext.nlf->GetAtomicElementSums(), x, ext.ye, y))
+   {
+      return;
+   }
    ext.elemR->Mult(x, ext.xe);
    MFEM_PERF_BEGIN("EANonlinearFormExtension::EAGradient::MultTranspose::MatVecMult");
    ElementMult(BatchedLinAlg::Op::N);

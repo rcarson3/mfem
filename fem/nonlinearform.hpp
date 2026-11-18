@@ -39,6 +39,9 @@ protected:
        #fnfi, and #bfnfi are not owned by this NonlinearForm. */
    bool extern_bfs;
 
+   /// See UseAtomicElementSums().
+   bool atomic_element_sums = false;
+
    /// Set of Domain Integrators to be assembled (added).
    Array<NonlinearFormIntegrator*> dnfi; // owned
    Array<Array<int>*>              dnfi_marker; // not owned
@@ -111,6 +114,18 @@ public:
 
        This method must be called before "assembly" with Setup(). */
    void SetAssemblyLevel(AssemblyLevel assembly_level, const ElementDofOrdering edf = ElementDofOrdering::LEXICOGRAPHIC);
+
+   /** @brief With AssemblyLevel::ELEMENT on a GPU, let the gradient add the
+       element products into its result with atomic additions. */
+   /** This skips the element vector of the result, so the gradient action is
+       faster, but the order in which the element contributions are added, and
+       so the rounding of the result, can change from run to run. By default
+       (@a use == false) the result is the same from run to run. The setting
+       has no effect on the host, where the result is always reproducible. */
+   void UseAtomicElementSums(bool use = true) { atomic_element_sums = use; }
+
+   /// Whether UseAtomicElementSums() is enabled.
+   bool GetAtomicElementSums() const { return atomic_element_sums; }
 
    FiniteElementSpace *FESpace() { return fes; }
    const FiniteElementSpace *FESpace() const { return fes; }

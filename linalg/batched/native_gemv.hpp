@@ -203,6 +203,114 @@ constexpr int GemvBatchPerBlock(int n, int threads)
 
 constexpr int GemvRoundUp(int n, int r) { return (n + r - 1) / r * r; }
 
+/// Input and output of the kernels below for contiguous element vectors:
+/// x_e and y_e are the e-th blocks of x and y, and y_e = alpha op(A_e) x_e +
+/// beta y_e (y is not read when beta == 0). Input(e, n_in) and
+/// Output(e, n_out) give the views of element e, given the kernel's sizes of
+/// x_e and y_e; the kernels read x_e[j] and call y_e.Store(i, dot).
+struct GemvContiguousIO
+{
+   const real_t *x;
+   real_t *y;
+   real_t alpha, beta;
+
+   struct Out
+   {
+      real_t *y_e;
+      real_t alpha, beta;
+      MFEM_HOST_DEVICE void Store(int i, real_t dot) const
+      {
+         y_e[i] = (beta == 0.0) ? alpha * dot : alpha * dot + beta * y_e[i];
+      }
+   };
+   MFEM_HOST_DEVICE const real_t *Input(size_t e, int n_in) const
+   {
+      return x + e * n_in;
+   }
+   MFEM_HOST_DEVICE Out Output(size_t e, int n_out) const
+   {
+      return {y + e * n_out, alpha, beta};
+   }
+};
+
+/// Element-to-L-vector index map of an element restriction: entry j of an
+/// element vector is component j / nd of the element's (j % nd)-th dof, and
+/// gather_map holds the signed L-dofs of the element dofs
+/// (ElementRestriction::GatherMap).
+struct GemvRestrictionMap
+{
+   const int *gather_map;
+   int nd, ndofs, vdim;
+   bool byvdim;
+
+   /// L-vector index of entry j of element e, and whether its sign is +.
+   MFEM_HOST_DEVICE int Index(size_t e, int j, bool &plus) const
+   {
+      const int k = j % nd, c = j / nd;
+      const int g = gather_map[k + nd * e];
+      plus = g >= 0;
+      const int l = plus ? g : -1 - g;
+      return byvdim ? c + vdim * l : l + ndofs * c;
+   }
+};
+
+/// Input and output through an element restriction, for y += R^T op(A_e) R x
+/// without element vectors: x_e is gathered from the L-vector x and op(A_e) x_e
+/// is added into the L-vector y with atomic additions.
+struct GemvRestrictionIO
+{
+   GemvRestrictionMap map;
+   const real_t *x;
+   real_t *y;
+
+   struct In
+   {
+      GemvRestrictionMap map;
+      const real_t *x;
+      size_t e;
+      MFEM_HOST_DEVICE real_t operator[](int j) const
+      {
+         bool plus;
+         const real_t v = x[map.Index(e, j, plus)];
+         return plus ? v : -v;
+      }
+   };
+   struct Out
+   {
+      GemvRestrictionMap map;
+      real_t *y;
+      size_t e;
+      MFEM_HOST_DEVICE void Store(int i, real_t dot) const
+      {
+         bool plus;
+         const int l = map.Index(e, i, plus);
+         AtomicAdd(y[l], plus ? dot : -dot);
+      }
+   };
+   MFEM_HOST_DEVICE In Input(size_t e, int) const { return {map, x, e}; }
+   MFEM_HOST_DEVICE Out Output(size_t e, int) const { return {map, y, e}; }
+};
+
+/// Gather x_e from an L-vector through an element restriction, as
+/// GemvRestrictionIO does, and store y_e = A_e x_e (or A_e^T x_e) in an
+/// E-vector. Each entry of y is written once, so the result does not depend on
+/// the order in which the threads run.
+struct GemvGatherIO
+{
+   GemvRestrictionMap map;
+   const real_t *x;
+   real_t *y;
+
+   MFEM_HOST_DEVICE GemvRestrictionIO::In Input(size_t e, int) const
+   {
+      return {map, x, e};
+   }
+   MFEM_HOST_DEVICE GemvContiguousIO::Out Output(size_t e, int n_out) const
+   {
+      return {y + e * n_out, 1.0, 0.0};
+   }
+};
+
 /// Matrices with m, n <= 32. A whole matrix is handled by one row of threads,
 /// and several matrices share a block of about BLOCK threads (fewer if the
 /// shared memory would exceed GEMV_SMEM_BYTES). x_e is staged in shared memory.
@@ -221,10 +329,9 @@ constexpr int GemvRoundUp(int n, int r) { return (n + r - 1) / r * r; }
 /// (On a GTX 1070, issuing all the loads before the barrier and using blocks of
 /// about 64 rather than 128 threads each raised the Trans bandwidth for n = 18
 /// to 31 from 170-195 to 205-210 GB/s.)
-template <bool TR, int T_M, int T_N, int T_MAX, int BLOCK>
+template <bool TR, int T_M, int T_N, int T_MAX, int BLOCK, class IO>
 void SmallGemv(const int m_, const int n_, const int n_mat, const real_t *A,
-               const real_t *x, real_t *y, const real_t alpha,
-               const real_t beta)
+               const IO io)
 {
    static_assert(T_MAX <= 32, "too large for the small-matrix kernel");
    constexpr int MAX_M = T_M ? T_M : T_MAX;
@@ -250,8 +357,8 @@ void SmallGemv(const int m_, const int n_, const int n_mat, const real_t *A,
       const bool active = e < n_mat;
       const size_t e_ = active ? e : 0;
       const real_t *A_e = A + e_ * m * n;
-      const real_t *x_e = x + e_ * n_in;
-      real_t *y_e = y + e_ * n_out;
+      const auto x_e = io.Input(e_, n_in);
+      const auto y_e = io.Output(e_, n_out);
       real_t a[MAX_N]; // row t of A_e
       MFEM_FOREACH_THREAD(t, x, MAX_T)
       {
@@ -295,33 +402,38 @@ void SmallGemv(const int m_, const int n_, const int n_mat, const real_t *A,
                   else { dot += a[j] * s_x[tz][j]; }
                }
             }
-            y_e[i] = (beta == 0.0) ? alpha * dot : alpha * dot + beta * y_e[i];
+            y_e.Store(i, dot);
          }
       }
    });
 }
 
 /// Square matrices of compile-time size, N <= 32.
-template <bool TR, int BLOCK, int N = 1>
+template <bool TR, int BLOCK, int N = 1, class IO>
+void SmallSquareGemvIO(const int n, const int n_mat, const real_t *A,
+                       const IO io)
+{
+   if constexpr (N > 32) { MFEM_ABORT("unreachable"); }
+   else if (n == N) { SmallGemv<TR, N, N, 32, BLOCK>(n, n, n_mat, A, io); }
+   else { SmallSquareGemvIO<TR, BLOCK, N + 1>(n, n_mat, A, io); }
+}
+
+/// SmallSquareGemvIO for contiguous element vectors.
+template <bool TR, int BLOCK>
 void SmallSquareGemv(const int n, const int n_mat, const real_t *A,
                      const real_t *x, real_t *y, const real_t alpha,
                      const real_t beta)
 {
-   if constexpr (N > 32) { MFEM_ABORT("unreachable"); }
-   else if (n == N)
-   {
-      SmallGemv<TR, N, N, 32, BLOCK>(n, n, n_mat, A, x, y, alpha, beta);
-   }
-   else { SmallSquareGemv<TR, BLOCK, N + 1>(n, n_mat, A, x, y, alpha, beta); }
+   SmallSquareGemvIO<TR, BLOCK>(n, n_mat, A,
+                                GemvContiguousIO{x, y, alpha, beta});
 }
 
 /// NoTrans with max(m, n) <= T_MAX: one thread per row with direct coalesced
 /// loads, several matrices per block, x_e staged in shared memory. Threads per
 /// matrix are m rounded up to a multiple of ROUND.
-template <int T_MAX, int ROUND, int BLOCK>
+template <int T_MAX, int ROUND, int BLOCK, class IO>
 void MediumGemvN(const int m, const int n, const int n_mat, const real_t *A,
-                 const real_t *x, real_t *y, const real_t alpha,
-                 const real_t beta)
+                 const IO io)
 {
    constexpr int C = GemvBatchPerBlock(GemvRoundUp(T_MAX, ROUND), BLOCK);
    const int X = GemvRoundUp(m, ROUND);
@@ -333,8 +445,8 @@ void MediumGemvN(const int m, const int n, const int n_mat, const real_t *A,
       const bool active = e < n_mat;
       const size_t e_ = active ? e : 0;
       const real_t *A_e = A + e_ * m * n;
-      const real_t *x_e = x + e_ * n;
-      real_t *y_e = y + e_ * m;
+      const auto x_e = io.Input(e_, n);
+      const auto y_e = io.Output(e_, m);
       MFEM_FOREACH_THREAD(t, x, n)
       {
          if (active) { s_x[tz][t] = x_e[t]; }
@@ -346,7 +458,7 @@ void MediumGemvN(const int m, const int n, const int n_mat, const real_t *A,
          {
             real_t dot = 0.0;
             for (int j = 0; j < n; j++) { dot += A_e[i + j * m] * s_x[tz][j]; }
-            y_e[i] = (beta == 0.0) ? alpha * dot : alpha * dot + beta * y_e[i];
+            y_e.Store(i, dot);
          }
       }
    });
@@ -360,10 +472,9 @@ void MediumGemvN(const int m, const int n, const int n_mat, const real_t *A,
 /// above that, G = 16 with NT = 256 is as fast or faster, and avoids a drop
 /// from about 210 to 150-175 GB/s that G = 8 with NT = 128 shows for n = 121 to
 /// 127.)
-template <int T_MAX, int G, int NT>
+template <int T_MAX, int G, int NT, class IO>
 void MediumGemvT(const int m, const int n, const int n_mat, const real_t *A,
-                 const real_t *x, real_t *y, const real_t alpha,
-                 const real_t beta)
+                 const IO io)
 {
    static_assert(NT % G == 0 && NT <= 1024, "invalid G or NT");
    static_assert(int(sizeof(real_t)) * T_MAX * (G + 2) <= GEMV_SMEM_BYTES,
@@ -378,8 +489,8 @@ void MediumGemvT(const int m, const int n, const int n_mat, const real_t *A,
       MFEM_SHARED real_t s_x[T_MAX];
       MFEM_SHARED real_t s_part[T_MAX][G + 1];
       const real_t *A_e = A + size_t(e) * m * n;
-      const real_t *x_e = x + size_t(e) * m;
-      real_t *y_e = y + size_t(e) * n;
+      const auto x_e = io.Input(size_t(e), m);
+      const auto y_e = io.Output(size_t(e), n);
       MFEM_FOREACH_THREAD(ty, y, Y)
       {
          MFEM_FOREACH_THREAD(tx, x, G)
@@ -410,7 +521,7 @@ void MediumGemvT(const int m, const int n, const int n_mat, const real_t *A,
             {
                real_t dot = 0.0;
                for (int g = 0; g < G; g++) { dot += s_part[j][g]; }
-               y_e[j] = (beta == 0.0) ? alpha * dot : alpha * dot + beta * y_e[j];
+               y_e.Store(j, dot);
             }
          }
       }
@@ -418,36 +529,55 @@ void MediumGemvT(const int m, const int n, const int n_mat, const real_t *A,
 }
 
 /// MediumGemvN with the smallest instantiated T_MAX that fits, max(m, n) <= 128.
+template <int ROUND, int BLOCK, class IO>
+void MediumGemvNSizedIO(const int m, const int n, const int n_mat,
+                        const real_t *A, const IO io)
+{
+   if (m <= 64 && n <= 64)
+   {
+      MediumGemvN<64, ROUND, BLOCK>(m, n, n_mat, A, io);
+   }
+   else { MediumGemvN<128, ROUND, BLOCK>(m, n, n_mat, A, io); }
+}
+
+/// MediumGemvNSizedIO for contiguous element vectors.
 template <int ROUND, int BLOCK>
 void MediumGemvNSized(const int m, const int n, const int n_mat,
                       const real_t *A, const real_t *x, real_t *y,
                       const real_t alpha, const real_t beta)
 {
-   if (m <= 64 && n <= 64)
-   {
-      MediumGemvN<64, ROUND, BLOCK>(m, n, n_mat, A, x, y, alpha, beta);
-   }
-   else { MediumGemvN<128, ROUND, BLOCK>(m, n, n_mat, A, x, y, alpha, beta); }
+   MediumGemvNSizedIO<ROUND, BLOCK>(m, n, n_mat, A,
+                                    GemvContiguousIO{x, y, alpha, beta});
 }
 
 /// MediumGemvT with the smallest instantiated T_MAX that fits, max(m, n) <= 128.
+template <int G, int NT, class IO>
+void MediumGemvTSizedIO(const int m, const int n, const int n_mat,
+                        const real_t *A, const IO io)
+{
+   const int big = m > n ? m : n;
+   if (big <= 32) { MediumGemvT<32, G, NT>(m, n, n_mat, A, io); }
+   else if (big <= 64) { MediumGemvT<64, G, NT>(m, n, n_mat, A, io); }
+   else if (big <= 96) { MediumGemvT<96, G, NT>(m, n, n_mat, A, io); }
+   else { MediumGemvT<128, G, NT>(m, n, n_mat, A, io); }
+}
+
+/// MediumGemvTSizedIO for contiguous element vectors.
 template <int G, int NT>
 void MediumGemvTSized(const int m, const int n, const int n_mat,
                       const real_t *A, const real_t *x, real_t *y,
                       const real_t alpha, const real_t beta)
 {
-   const int big = m > n ? m : n;
-   if (big <= 32) { MediumGemvT<32, G, NT>(m, n, n_mat, A, x, y, alpha, beta); }
-   else if (big <= 64) { MediumGemvT<64, G, NT>(m, n, n_mat, A, x, y, alpha, beta); }
-   else if (big <= 96) { MediumGemvT<96, G, NT>(m, n, n_mat, A, x, y, alpha, beta); }
-   else { MediumGemvT<128, G, NT>(m, n, n_mat, A, x, y, alpha, beta); }
+   MediumGemvTSizedIO<G, NT>(m, n, n_mat, A,
+                             GemvContiguousIO{x, y, alpha, beta});
 }
 
-/// Run the kernel that P selects for op(A_e) with A_e of size m x n. Returns
-/// false if no kernel applies (max(m, n) > 128).
-template <typename P = DefaultGemvParams>
-bool DeviceGemv(bool tr, int m, int n, int n_mat, const real_t *A,
-                const real_t *x, real_t *y, real_t alpha, real_t beta)
+/// Run the kernel that P selects for op(A_e) with A_e of size m x n, reading
+/// x_e and writing the result through @a io (GemvContiguousIO or
+/// GemvRestrictionIO). Returns false if no kernel applies (max(m, n) > 128).
+template <typename P = DefaultGemvParams, class IO>
+bool DeviceGemvIO(bool tr, int m, int n, int n_mat, const real_t *A,
+                  const IO io)
 {
    static_assert(P::SMALL_BLOCK_N >= 1 && P::SMALL_BLOCK_N <= 1024 &&
                  P::SMALL_BLOCK_T >= 1 && P::SMALL_BLOCK_T <= 1024 &&
@@ -463,42 +593,46 @@ bool DeviceGemv(bool tr, int m, int n, int n_mat, const real_t *A,
    {
       if (big <= P::MED_T_SWITCH)
       {
-         MediumGemvTSized<P::MED_T_G1, P::MED_T_NT1>(m, n, n_mat, A, x, y,
-                                                    alpha, beta);
+         MediumGemvTSizedIO<P::MED_T_G1, P::MED_T_NT1>(m, n, n_mat, A, io);
       }
       else
       {
-         MediumGemvTSized<P::MED_T_G2, P::MED_T_NT2>(m, n, n_mat, A, x, y,
-                                                    alpha, beta);
+         MediumGemvTSizedIO<P::MED_T_G2, P::MED_T_NT2>(m, n, n_mat, A, io);
       }
    }
    else if (big > 32)
    {
-      MediumGemvNSized<P::MED_N_ROUND, P::MED_N_BLOCK>(m, n, n_mat, A, x, y,
-                                                       alpha, beta);
+      MediumGemvNSizedIO<P::MED_N_ROUND, P::MED_N_BLOCK>(m, n, n_mat, A, io);
    }
    else if (m == n)
    {
       if (tr)
       {
-         SmallSquareGemv<true, P::SMALL_BLOCK_T>(n, n_mat, A, x, y, alpha, beta);
+         SmallSquareGemvIO<true, P::SMALL_BLOCK_T>(n, n_mat, A, io);
       }
       else
       {
-         SmallSquareGemv<false, P::SMALL_BLOCK_N>(n, n_mat, A, x, y, alpha, beta);
+         SmallSquareGemvIO<false, P::SMALL_BLOCK_N>(n, n_mat, A, io);
       }
    }
    else if (tr)
    {
-      SmallGemv<true, 0, 0, 32, P::SMALL_BLOCK_T>(m, n, n_mat, A, x, y, alpha,
-                                                  beta);
+      SmallGemv<true, 0, 0, 32, P::SMALL_BLOCK_T>(m, n, n_mat, A, io);
    }
    else
    {
-      SmallGemv<false, 0, 0, 32, P::SMALL_BLOCK_N>(m, n, n_mat, A, x, y, alpha,
-                                                   beta);
+      SmallGemv<false, 0, 0, 32, P::SMALL_BLOCK_N>(m, n, n_mat, A, io);
    }
    return true;
+}
+
+/// DeviceGemvIO for contiguous element vectors x and y.
+template <typename P = DefaultGemvParams>
+bool DeviceGemv(bool tr, int m, int n, int n_mat, const real_t *A,
+                const real_t *x, real_t *y, real_t alpha, real_t beta)
+{
+   const GemvContiguousIO io{x, y, alpha, beta};
+   return DeviceGemvIO<P>(tr, m, n, n_mat, A, io);
 }
 
 } // namespace batched_gemv
