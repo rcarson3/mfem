@@ -349,14 +349,28 @@ void ParNonlinearForm::GradientSharedFaces(const Vector &x,
 
 Operator &ParNonlinearForm::GetGradient(const Vector &x) const
 {
-   if (NonlinearForm::ext) { return NonlinearForm::GetGradient(x); }
+   auto *fa_ext = dynamic_cast<FANonlinearFormExtension*>(NonlinearForm::ext);
+   if (NonlinearForm::ext && !fa_ext)
+   {
+      return NonlinearForm::GetGradient(x);
+   }
 
    ParFiniteElementSpace *pfes = ParFESpace();
 
    pGrad.Clear();
    OperatorHandle dA(pGrad.Type()), Ph(pGrad.Type()), hdA;
 
-   if (fnfi.Size())
+   if (fa_ext)
+   {
+      // Full assembly: the local gradient is assembled from the integrators'
+      // element matrices, on the device when one is in use.
+      MFEM_VERIFY(fnfi.Size() == 0,
+                  "Full assembly does not support interior face integrators");
+      SparseMatrix &A_local = fa_ext->GetGradientMatrix(Prolongate(x));
+      dA.MakeSquareBlockDiag(pfes->GetComm(), pfes->GlobalVSize(),
+                             pfes->GetDofOffsets(), &A_local);
+   }
+   else if (fnfi.Size())
    {
       const int skip_zeros = 0;
 

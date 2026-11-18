@@ -330,6 +330,12 @@ Operator &FANonlinearFormExtension::GetGradient(const Vector &x) const
    return faGrad;
 }
 
+SparseMatrix &FANonlinearFormExtension::GetGradientMatrix(const Vector &x) const
+{
+   faGrad.AssembleGrad(x);
+   return *mat;
+}
+
 MFNonlinearFormExtension::MFNonlinearFormExtension(const NonlinearForm *form, const ElementDofOrdering edf_):
    NonlinearFormExtension(form), fes(*form->FESpace()), edf(edf_)
 {

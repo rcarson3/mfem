@@ -247,11 +247,13 @@ private:
    };
 
 protected:
-   mutable SparseMatrix *mat;
+   mutable SparseMatrix *mat = nullptr;
    mutable FAGradient faGrad;
 
 public:
    FANonlinearFormExtension(const NonlinearForm *nlf, const ElementDofOrdering edf = ElementDofOrdering::LEXICOGRAPHIC);
+
+   ~FANonlinearFormExtension() { delete mat; }
 
    using PANonlinearFormExtension::Assemble;
    using PANonlinearFormExtension::Mult;
@@ -265,6 +267,11 @@ public:
        which enables support for the method FormSystemOperator to define the
        matrix-free global true-dof gradient with imposed boundary conditions. */
    virtual Operator &GetGradient(const Vector &x) const override;
+
+   /** @brief Assemble the gradient at the L-vector @a x and return it as a
+       local (L-to-L) SparseMatrix, without essential boundary conditions.
+       ParNonlinearForm uses it to form the parallel gradient. */
+   SparseMatrix &GetGradientMatrix(const Vector &x) const;
 
 };
 

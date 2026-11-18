@@ -96,3 +96,114 @@ TEST_CASE("NonlinearForm Boundary Integrator", "[NonlinearForm]")
    u2 -= u1;
    REQUIRE(u2.Norml2() == MFEM_Approx(0.0, 1e-5));
 }
+
+#ifdef MFEM_USE_MPI
+
+namespace
+{
+
+// VectorConvectionNLFIntegrator with an element-assembled gradient built from
+// its element gradients, so that full (FA) assembly can be compared with the
+// legacy assembly of the same, non-symmetric, element matrices.
+class EAVectorConvectionNLFIntegrator : public VectorConvectionNLFIntegrator
+{
+public:
+   void AssembleGradEA(const Vector &x, const FiniteElementSpace &fes,
+                       Vector &ea_data) override
+   {
+      const int ne = fes.GetNE();
+      const int n = fes.GetTypicalFE()->GetDof() * fes.GetVDim();
+      const real_t *h_x = x.HostRead();
+      real_t *h_ea = ea_data.HostReadWrite();
+      DenseMatrix elmat;
+      for (int e = 0; e < ne; e++)
+      {
+         // E-vector layout: the dofs of each component, component by component,
+         // which is also the order of the element vdofs.
+         Vector el_x(const_cast<real_t*>(h_x) + e*n, n);
+         ElementTransformation *T = fes.GetElementTransformation(e);
+         AssembleElementGrad(*fes.GetFE(e), *T, el_x, elmat);
+         // ea_data(j, i, e) holds the entry of row (test dof) i and column
+         // (trial dof) j.
+         for (int i = 0; i < n; i++)
+         {
+            for (int j = 0; j < n; j++)
+            {
+               h_ea[j + n*(i + n*e)] += elmat(i, j);
+            }
+         }
+      }
+   }
+};
+
+}
+
+TEST_CASE("ParNonlinearForm full and element assembly of vector gradients",
+          "[ParNonlinearForm][Parallel][GPU]")
+{
+   const auto order = GENERATE(1, 2);
+   const auto ordering = GENERATE(Ordering::byNODES, Ordering::byVDIM);
+   CAPTURE(order, ordering);
+
+   Mesh serial_mesh = Mesh::MakeCartesian3D(3, 3, 3, Element::HEXAHEDRON);
+   ParMesh mesh(MPI_COMM_WORLD, serial_mesh);
+   const int dim = mesh.Dimension();
+   H1_FECollection fec(order, dim);
+   ParFiniteElementSpace fes(&mesh, &fec, dim, ordering);
+
+   Array<int> ess_bdr(mesh.bdr_attributes.Max());
+   ess_bdr = 0;
+   ess_bdr[0] = 1;
+   Array<int> ess_tdofs;
+   fes.GetEssentialTrueDofs(ess_bdr, ess_tdofs);
+
+   ParNonlinearForm legacy(&fes), full(&fes), element(&fes);
+   legacy.AddDomainIntegrator(new EAVectorConvectionNLFIntegrator);
+   full.AddDomainIntegrator(new EAVectorConvectionNLFIntegrator);
+   element.AddDomainIntegrator(new EAVectorConvectionNLFIntegrator);
+   full.SetAssemblyLevel(AssemblyLevel::FULL, ElementDofOrdering::NATIVE);
+   element.SetAssemblyLevel(AssemblyLevel::ELEMENT, ElementDofOrdering::NATIVE);
+   legacy.SetEssentialTrueDofs(ess_tdofs);
+   full.SetEssentialTrueDofs(ess_tdofs);
+   element.SetEssentialTrueDofs(ess_tdofs);
+
+   Vector x(fes.GetTrueVSize());
+   x.Randomize(1);
+   auto *A_legacy = dynamic_cast<HypreParMatrix*>(&legacy.GetGradient(x));
+   auto *A_full = dynamic_cast<HypreParMatrix*>(&full.GetGradient(x));
+   REQUIRE(A_legacy != nullptr);
+   REQUIRE(A_full != nullptr);
+
+   Vector v(fes.GetTrueVSize()), y_legacy(v.Size()), y_full(v.Size());
+   v.Randomize(2);
+   A_legacy->Mult(v, y_legacy);
+   A_full->Mult(v, y_full);
+   y_full -= y_legacy;
+   const real_t scale = GlobalLpNorm(infinity(), y_legacy.Normlinf(),
+                                     MPI_COMM_WORLD);
+   REQUIRE(GlobalLpNorm(infinity(), y_full.Normlinf(), MPI_COMM_WORLD)
+           <= 1e-12 * scale);
+
+   A_legacy->MultTranspose(v, y_legacy);
+   A_full->MultTranspose(v, y_full);
+   y_full -= y_legacy;
+   REQUIRE(GlobalLpNorm(infinity(), y_full.Normlinf(), MPI_COMM_WORLD)
+           <= 1e-12 * scale);
+
+   // The element-assembled gradient applies the same matrix without forming it.
+   Operator &A_element = element.GetGradient(x);
+   Vector y_element(v.Size());
+   A_legacy->Mult(v, y_legacy);
+   A_element.Mult(v, y_element);
+   y_element -= y_legacy;
+   REQUIRE(GlobalLpNorm(infinity(), y_element.Normlinf(), MPI_COMM_WORLD)
+           <= 1e-12 * scale);
+
+   A_legacy->MultTranspose(v, y_legacy);
+   A_element.MultTranspose(v, y_element);
+   y_element -= y_legacy;
+   REQUIRE(GlobalLpNorm(infinity(), y_element.Normlinf(), MPI_COMM_WORLD)
+           <= 1e-12 * scale);
+}
+
+#endif // MFEM_USE_MPI
