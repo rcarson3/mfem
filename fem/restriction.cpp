@@ -167,6 +167,37 @@ void ElementRestriction::TAddMultTranspose(const Vector& x, Vector& y) const
    auto d_indices = indices.Read();
    auto d_x = Reshape(x.Read(), nd, vd, ne);
    auto d_y = Reshape(ADD ? y.ReadWrite() : y.Write(), t?vd:ndofs, t?ndofs:vd);
+   // For up to 3 components, each element entry of the dof is decoded once and
+   // added to all components; each component sums the entries in the same order
+   // as the general loop below.
+   constexpr int MAX_VD = 3;
+   if (vd <= MAX_VD)
+   {
+      mfem::forall(ndofs, [=] MFEM_HOST_DEVICE (int i)
+      {
+         const int offset = d_offsets[i];
+         const int next_offset = d_offsets[i + 1];
+         real_t dof_value[MAX_VD] = {};
+         for (int j = offset; j < next_offset; ++j)
+         {
+            const int index = d_indices[j];
+            const bool plus = index >= 0;
+            const int idx_j = plus ? index : -1 - index;
+            const int k = idx_j % nd;
+            const int e = idx_j / nd;
+            for (int c = 0; c < vd; ++c)
+            {
+               dof_value[c] += plus ? d_x(k, c, e) : -d_x(k, c, e);
+            }
+         }
+         for (int c = 0; c < vd; ++c)
+         {
+            if (ADD) { d_y(t?c:i,t?i:c) += dof_value[c]; }
+            else { d_y(t?c:i,t?i:c) = dof_value[c]; }
+         }
+      });
+      return;
+   }
    mfem::forall(ndofs, [=] MFEM_HOST_DEVICE (int i)
    {
       const int offset = d_offsets[i];
