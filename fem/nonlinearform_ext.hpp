@@ -64,6 +64,10 @@ private:
    protected:
       const PANonlinearFormExtension &ext;
 
+      /// Apply the gradient through the element restriction with the single
+      /// domain integrator's MultGradPARestricted, if it provides it.
+      bool RestrictedMult(const Vector &x, Vector &y, bool transpose) const;
+
    public:
       /// Assumes that @a g is a ldof Vector.
       PAGradient(const PANonlinearFormExtension &ext);
@@ -103,7 +107,8 @@ protected:
    mutable PAGradient paGrad;
 
 public:
-   PANonlinearFormExtension(const NonlinearForm *nlf, const ElementDofOrdering edf = ElementDofOrdering::LEXICOGRAPHIC);
+   PANonlinearFormExtension(const NonlinearForm *nlf,
+                            const ElementDofOrdering edf = ElementDofOrdering::LEXICOGRAPHIC);
 
    /// Prepare the PANonlinearFormExtension for evaluation with Mult().
    /** This method must be called before the first call to Mult(), when the mesh
@@ -130,6 +135,66 @@ public:
 
    /// Called by NonlinearForm::Update() to reflect changes in the FE space.
    void Update() override;
+};
+
+/// 3x3 node-block matrix of the local L-vector, summed from element matrices.
+/** Used by EANonlinearFormExtension with NonlinearForm::UseNodeBlockGradient()
+    for vector spaces of dimension 3. Block row i and block column j are nodes
+    (scalar dofs) of the space; block (i, j) couples the 3 components of node j
+    (input) to those of node i (output). Setup() builds the block structure and,
+    for every block, the list of element-matrix blocks that add up to it, in
+    element order (once per mesh, on the host). Assemble() sums them (once per
+    gradient, on the device); each block is summed in that fixed order, without
+    atomics, so the result does not depend on the order in which threads run. */
+class EANodeBlockMatrix
+{
+   int nd = 0, ne = 0, ndofs = 0;
+   bool byvdim = false, ready = false;
+   Array<int> row_ptr;      // ndofs + 1
+   Array<int> col;          // block column (node) of each block
+   Array<int> diag_slot;    // block (i, i) of each row
+   Array<int> transposed;   // slot of block (j, i) for block (i, j)
+   Array<int> contrib_ptr;  // number of blocks + 1
+   Array<int> contrib_elem; // element of each contribution
+   Array<int> contrib_pair; // test node a + nd * trial node b within it
+   // Sliced ELL storage: rows in slices of C (C = 32 on GPUs, so that the
+   // threads of a warp read consecutive entries; C = 1 on the host, plain
+   // CSR). Slice s holds (slice_ptr[s + 1] - slice_ptr[s]) / C block positions
+   // per row; position kk of row i (lane l = i % C) is slice_ptr[s] + kk C + l.
+   // Entry m = c + 3 d of the block there is
+   // vals[9 slice_ptr[s] + (9 kk + m) C + l]. Rows without blocks (nodes of no
+   // element) have diag_base -1.
+   int C = 1;
+   Array<int> slice_ptr;    // number of slices + 1, in block positions
+   Array<int> sell_col;     // block column of each position, -1 for padding
+   Array<int> sell_tr;      // value base of each position's transposed block
+   Array<int> vbase;        // value base (entry 0) of each CSR block slot
+   Array<int> diag_base;    // value base of each row's diagonal block
+   Vector vals;
+
+public:
+   /** @brief Build the structure for the element restriction @a er (gather
+       map of @a nelem elements with @a ndof_elem nodes each) of a space with
+       @a nodes scalar dofs, 3 components, ordered by vdim if @a by_vdim. */
+   /** Returns false (and the matrix stays unusable) if a dof of @a er has a
+       negative orientation (not supported). */
+   bool Setup(const ElementRestriction &er, int ndof_elem, int nelem, int nodes,
+              bool by_vdim);
+
+   /// Whether Setup() succeeded.
+   bool Ready() const { return ready; }
+
+   /// Sum the blocks from the element matrices @a ea_data(trial, test, elem).
+   void Assemble(const Vector &ea_data);
+
+   /// y = A x, or y = A^T x if @a transpose; @a x and @a y are L-vectors.
+   void Mult(const Vector &x, Vector &y, bool transpose) const;
+
+   /// The diagonal of the matrix as an L-vector.
+   void GetDiagonal(Vector &diag) const;
+
+   /// Number of nonzero blocks.
+   int NumBlocks() const { return col.Size(); }
 };
 
 /// Data and methods for element-assembled bilinear forms
@@ -188,9 +253,19 @@ protected:
    // Element matrices ea_data(trial, test, elem), trial index fastest
    mutable Vector ea_data;
    mutable EAGradient eaGrad;
+   // Node-block form of the gradient (NonlinearForm::UseNodeBlockGradient())
+   mutable EANodeBlockMatrix node_blocks;
+   mutable bool node_blocks_setup = false;
+   /// Whether the gradient uses node_blocks (sets them up on first use).
+   bool UsesNodeBlocks() const;
 
 public:
-   EANonlinearFormExtension(const NonlinearForm *nlf, const ElementDofOrdering edf = ElementDofOrdering::LEXICOGRAPHIC);
+   /// Called by NonlinearForm::Update() to reflect changes in the FE space.
+   void Update() override;
+
+public:
+   EANonlinearFormExtension(const NonlinearForm *nlf,
+                            const ElementDofOrdering edf = ElementDofOrdering::LEXICOGRAPHIC);
 
    using PANonlinearFormExtension::Assemble;
    using PANonlinearFormExtension::Mult;
@@ -251,7 +326,8 @@ protected:
    mutable FAGradient faGrad;
 
 public:
-   FANonlinearFormExtension(const NonlinearForm *nlf, const ElementDofOrdering edf = ElementDofOrdering::LEXICOGRAPHIC);
+   FANonlinearFormExtension(const NonlinearForm *nlf,
+                            const ElementDofOrdering edf = ElementDofOrdering::LEXICOGRAPHIC);
 
    ~FANonlinearFormExtension() { delete mat; }
 
@@ -285,7 +361,8 @@ protected:
    const ElementDofOrdering edf;
 
 public:
-   MFNonlinearFormExtension(const NonlinearForm*, const ElementDofOrdering edf_ = ElementDofOrdering::LEXICOGRAPHIC);
+   MFNonlinearFormExtension(const NonlinearForm*,
+                            const ElementDofOrdering edf_ = ElementDofOrdering::LEXICOGRAPHIC);
 
    /// Prepare the MFNonlinearFormExtension for evaluation with Mult().
    void Assemble() override;

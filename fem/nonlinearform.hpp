@@ -42,6 +42,9 @@ protected:
    /// See UseAtomicElementSums().
    bool atomic_element_sums = false;
 
+   /// See UseNodeBlockGradient().
+   bool node_block_gradient = false;
+
    /// Set of Domain Integrators to be assembled (added).
    Array<NonlinearFormIntegrator*> dnfi; // owned
    Array<Array<int>*>              dnfi_marker; // not owned
@@ -113,7 +116,8 @@ public:
        is currently not supported.
 
        This method must be called before "assembly" with Setup(). */
-   void SetAssemblyLevel(AssemblyLevel assembly_level, const ElementDofOrdering edf = ElementDofOrdering::LEXICOGRAPHIC);
+   void SetAssemblyLevel(AssemblyLevel assembly_level,
+                         const ElementDofOrdering edf = ElementDofOrdering::LEXICOGRAPHIC);
 
    /** @brief With AssemblyLevel::ELEMENT on a GPU, let the gradient add the
        element products into its result with atomic additions. */
@@ -126,6 +130,23 @@ public:
 
    /// Whether UseAtomicElementSums() is enabled.
    bool GetAtomicElementSums() const { return atomic_element_sums; }
+
+   /** @brief With AssemblyLevel::ELEMENT and a vector space of dimension 3,
+       apply the gradient through a node-block matrix assembled from the
+       element matrices. */
+   /** After the element matrices are assembled (once per gradient), each node
+       pair's 3x3 blocks of the element matrices are summed into one block of a
+       sparse matrix of the local L-vector (block rows and columns are nodes),
+       and the gradient's Mult and MultTranspose apply that matrix. It is the
+       same operator, but each node pair's block is read once per product
+       instead of once per element sharing the pair, and no element vectors are
+       needed. The blocks are summed in element order without atomics, so the
+       result is the same from run to run; it differs from the element-wise
+       product only by rounding. */
+   void UseNodeBlockGradient(bool use = true) { node_block_gradient = use; }
+
+   /// Whether UseNodeBlockGradient() is enabled.
+   bool GetNodeBlockGradient() const { return node_block_gradient; }
 
    FiniteElementSpace *FESpace() { return fes; }
    const FiniteElementSpace *FESpace() const { return fes; }

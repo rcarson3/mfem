@@ -121,9 +121,10 @@ public:
        evaluations on the given FE space @a fes at the state @a x. */
    /** The result of the element assembly is stored internally so that it can be
        used later in the methods AddMultGradPA() and AssembleGradDiagonalEA().
-       The state Vector @a x is an E-vector. 
+       The state Vector @a x is an E-vector.
        The resulting element matrix data is stored in EA data*/
-   virtual void AssembleGradEA(const Vector &x, const FiniteElementSpace &fes, Vector &ea_data);
+   virtual void AssembleGradEA(const Vector &x, const FiniteElementSpace &fes,
+                               Vector &ea_data);
 
    /// Compute the local (to the MPI rank) energy with partial assembly.
    /** Here the state @a x is an E-vector. This method can be called only after
@@ -138,12 +139,12 @@ public:
        This method can be called only after the method AssemblePA() has been
        called. */
    virtual void AddMultPA(const Vector &x, Vector &y) const;
-   
+
    /** @brief Prepare the integrator for partial assembly (PA) gradient
        evaluations on the given FE space @a fes */
    /** The result of the partial assembly is stored internally so that it can be
        used later in the methods AddMultGradPA() and AssembleGradDiagonalPA().
-       The state Vector @a x is an E-vector. */                                                           
+       The state Vector @a x is an E-vector. */
    virtual void AssembleGradPA(const FiniteElementSpace &fes);
    /// Method for partially assembled transposed action of the gradient.
    /** Perform the action of operator y += K^T x where K is the gradient
@@ -171,6 +172,21 @@ public:
        @param[in]     x  The gradient Operator is applied to the Vector @a x.
        @param[in,out] y  The result Vector: $ y += G x $. */
    virtual void AddMultGradPA(const Vector &x, Vector &y) const;
+
+   /// Partially assembled gradient action through an element restriction.
+   /** Optional fused form of AddMultGradPA (or of AddMultTransposeGradPA when
+       @a transpose is true) for a form with this integrator only: computes
+       $ y = R^T G_e R x $, where R is @a er, @a x and @a y are L-vectors and
+       @a y is overwritten; @a ye is an E-vector the method may use as scratch.
+       Returns false, without doing anything, when the integrator does not
+       provide it; PANonlinearFormExtension then uses the E-vector path. To give
+       the same result as that path, an implementation must sum each entry of
+       @a y over its element contributions in element order, as
+       ElementRestriction::MultTranspose does. */
+   virtual bool MultGradPARestricted(const ElementRestriction &/*er*/,
+                                     const Vector &/*x*/, Vector &/*ye*/,
+                                     Vector &/*y*/, bool /*transpose*/) const
+   { return false; }
 
    /// Method for computing the diagonal of the gradient with partial assembly.
    /** The result Vector @a diag is an E-Vector. This method can be called only
