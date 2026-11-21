@@ -501,8 +501,11 @@ TEST_CASE("Batched matrix-vector products",
                            BatchedLinAlg::GPU_BLAS,
                            BatchedLinAlg::MAGMA);
    if (!BatchedLinAlg::IsAvailable(backend)) { return; }
-   // Sizes on both sides of the backends' internal blocking (the host code
-   // works on 64 rows and 4 products at a time).
+   // Sizes on both sides of the internal blocking of the kernels: the host
+   // kernels (internal::batched_gemv::HostGemvN and HostGemvT) work on 64 rows
+   // and keep 4 partial sums; the GPU kernels switch at 32 and 128. The
+   // kernels with element restrictions (GemvGatherIO) are tested through the
+   // element-assembled nonlinear gradient in test_nonlinearform.cpp.
    const auto m = GENERATE(1, 3, 7, 64, 70);
    const auto n = GENERATE(1, 5, 9, 67);
    const auto beta = GENERATE(0.0, 0.5);

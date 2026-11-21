@@ -88,10 +88,15 @@ public:
    void FillSparseMatrix(const Vector &mat_ea, SparseMatrix &mat) const;
 
    /** Fill the I array of SparseMatrix corresponding to the sparsity pattern
-       given by this ElementRestriction. */
+       given by this ElementRestriction. For a space with vdim > 1 every
+       component of a dof has its own row, coupled to all the components of
+       every dof it shares an element with. */
    int FillI(SparseMatrix &mat) const;
    /** Fill the J and Data arrays of SparseMatrix corresponding to the sparsity
-       pattern given by this ElementRestriction, and the values of ea_data. */
+       pattern given by this ElementRestriction, and the values of ea_data.
+       ea_data holds one (vdim nd) x (vdim nd) matrix per element, indexed by
+       the element's vector dofs in E-vector order (dof k, component c at
+       k + c nd), trial index fastest. */
    void FillJAndData(const Vector &ea_data, SparseMatrix &mat) const;
    /// @private Not part of the public interface (device kernel limitation).
    ///

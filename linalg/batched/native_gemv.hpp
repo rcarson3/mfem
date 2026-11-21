@@ -98,10 +98,10 @@
 #define MFEM_GEMV_MED_T_NT2 256
 #endif
 #else
-// NVIDIA GPUs: measured on a GTX 1070 (sm_61). Compute capabilities 8.0
-// (A100), 9.0 (H100, H200, GH200) and 10.0 (B200, GB200) have the same limits
-// of 32 resident blocks and 64 resident warps per SM, and more shared memory
-// per SM.
+// NVIDIA GPUs: chosen with config/tune_batched_gemv.py. Compute capabilities
+// 6.x, 8.0, 9.0 and 10.0 all allow 32 resident blocks and 64 resident warps per
+// SM; the newer ones have more shared memory per SM, so rerunning the tuner
+// there may favor other values.
 #ifndef MFEM_GEMV_SMALL_BLOCK_N
 #define MFEM_GEMV_SMALL_BLOCK_N 64
 #endif
@@ -203,11 +203,30 @@ constexpr int GemvBatchPerBlock(int n, int threads)
 
 constexpr int GemvRoundUp(int n, int r) { return (n + r - 1) / r * r; }
 
-/// Input and output of the kernels below for contiguous element vectors:
-/// x_e and y_e are the e-th blocks of x and y, and y_e = alpha op(A_e) x_e +
-/// beta y_e (y is not read when beta == 0). Input(e, n_in) and
-/// Output(e, n_out) give the views of element e, given the kernel's sizes of
-/// x_e and y_e; the kernels read x_e[j] and call y_e.Store(i, dot).
+/// Whether the GPU kernels of this file can run: a CUDA or HIP device. Other
+/// backends (the debug device, OCCA, libCEED, the host) use generic code.
+inline bool DeviceGemvEnabled()
+{
+   return Device::Allows(Backend::CUDA | Backend::HIP | Backend::RAJA_CUDA |
+                         Backend::RAJA_HIP);
+}
+
+// The kernels below read the element vectors x_e and write the results through
+// an IO object, so that the same kernels serve contiguous element vectors
+// (BatchedLinAlg) and vectors gathered through an element restriction
+// (EANonlinearFormExtension). An IO type provides
+//    Input(e, n_in)    an object whose operator[](j) returns entry j of x_e,
+//                      given the size n_in of x_e;
+//    Output(e, n_out)  an object whose Store(i, dot) is called once for each
+//                      entry i of op(A_e) x_e (dot is that entry), given the
+//                      size n_out of y_e.
+// GemvContiguousIO: x_e and y_e are consecutive blocks of x and y, and
+//    y_e = alpha op(A_e) x_e + beta y_e.
+// GemvGatherIO: x_e is gathered from an L-vector through an element
+//    restriction, and y_e = op(A_e) x_e is written to an E-vector.
+
+/// Contiguous element vectors: x_e and y_e are the e-th blocks of x and y, and
+/// y_e = alpha op(A_e) x_e + beta y_e (y is not read when beta == 0).
 struct GemvContiguousIO
 {
    const real_t *x;
@@ -233,75 +252,66 @@ struct GemvContiguousIO
    }
 };
 
-/// Element-to-L-vector index map of an element restriction: entry j of an
-/// element vector is component j / nd of the element's (j % nd)-th dof, and
-/// gather_map holds the signed L-dofs of the element dofs
-/// (ElementRestriction::GatherMap).
+/// Element-to-L-vector index map of an element restriction. Entry j of an
+/// element vector is component j / nd of the element's (j % nd)-th dof (the
+/// E-vector order of ElementRestriction). gather_map is
+/// ElementRestriction::GatherMap(): the L-dof of each element dof, stored as
+/// -1 - dof for a dof whose orientation is opposite to the element's, whose
+/// values then change sign.
 struct GemvRestrictionMap
 {
    const int *gather_map;
    int nd, ndofs, vdim;
    bool byvdim;
 
-   /// L-vector index of entry j of element e, and whether its sign is +.
-   MFEM_HOST_DEVICE int Index(size_t e, int j, bool &plus) const
+   /// L-dof of dof @a k of element @a e; @a plus is set to false if the
+   /// values of that dof change sign.
+   MFEM_HOST_DEVICE int Dof(size_t e, int k, bool &plus) const
    {
-      const int k = j % nd, c = j / nd;
       const int g = gather_map[k + nd * e];
       plus = g >= 0;
-      const int l = plus ? g : -1 - g;
+      return plus ? g : -1 - g;
+   }
+
+   /// L-vector index of component @a c of L-dof @a l.
+   MFEM_HOST_DEVICE int VectorIndex(int l, int c) const
+   {
       return byvdim ? c + vdim * l : l + ndofs * c;
+   }
+
+   /// L-vector index of entry @a j of element @a e; @a plus is set to false
+   /// if the value changes sign.
+   MFEM_HOST_DEVICE int Index(size_t e, int j, bool &plus) const
+   {
+      return VectorIndex(Dof(e, j % nd, plus), j / nd);
    }
 };
 
-/// Input and output through an element restriction, for y += R^T op(A_e) R x
-/// without element vectors: x_e is gathered from the L-vector x and op(A_e) x_e
-/// is added into the L-vector y with atomic additions.
-struct GemvRestrictionIO
+/// Entry j of the element vector x_e, gathered from the L-vector x.
+struct GemvGatheredInput
 {
    GemvRestrictionMap map;
    const real_t *x;
-   real_t *y;
-
-   struct In
+   size_t e;
+   MFEM_HOST_DEVICE real_t operator[](int j) const
    {
-      GemvRestrictionMap map;
-      const real_t *x;
-      size_t e;
-      MFEM_HOST_DEVICE real_t operator[](int j) const
-      {
-         bool plus;
-         const real_t v = x[map.Index(e, j, plus)];
-         return plus ? v : -v;
-      }
-   };
-   struct Out
-   {
-      GemvRestrictionMap map;
-      real_t *y;
-      size_t e;
-      MFEM_HOST_DEVICE void Store(int i, real_t dot) const
-      {
-         bool plus;
-         const int l = map.Index(e, i, plus);
-         AtomicAdd(y[l], plus ? dot : -dot);
-      }
-   };
-   MFEM_HOST_DEVICE In Input(size_t e, int) const { return {map, x, e}; }
-   MFEM_HOST_DEVICE Out Output(size_t e, int) const { return {map, y, e}; }
+      bool plus;
+      const real_t v = x[map.Index(e, j, plus)];
+      return plus ? v : -v;
+   }
 };
 
-/// Gather x_e from an L-vector through an element restriction, as
-/// GemvRestrictionIO does, and store y_e = A_e x_e (or A_e^T x_e) in an
-/// E-vector. Each entry of y is written once, so the result does not depend on
-/// the order in which the threads run.
+/// x_e gathered from an L-vector through an element restriction, and
+/// y_e = op(A_e) x_e written to an E-vector (alpha = 1, beta = 0). Each entry
+/// of y is written once, so the result does not depend on the order in which
+/// the threads run.
 struct GemvGatherIO
 {
    GemvRestrictionMap map;
    const real_t *x;
    real_t *y;
 
-   MFEM_HOST_DEVICE GemvRestrictionIO::In Input(size_t e, int) const
+   MFEM_HOST_DEVICE GemvGatheredInput Input(size_t e, int) const
    {
       return {map, x, e};
    }
@@ -310,6 +320,68 @@ struct GemvGatherIO
       return {y + e * n_out, 1.0, 0.0};
    }
 };
+
+// Host kernels for one matrix per thread, shared by NativeBatchedLinAlg on the
+// host and by the element-assembled nonlinear gradient
+// (fem/nonlinearform_ext.cpp), so that both give the same results. They read
+// A_e in memory order, so that the inner loops vectorize. They are not meant
+// for GPUs, where one thread per matrix leaves most of the device idle.
+
+/// y = alpha A x + beta y (y is not read when beta == 0) for a column-major
+/// m x n matrix @a A, as a sum of the columns of A: y(i) adds A(i, j) x(j) in
+/// the order j = 0, ..., n - 1, as a dot product would. Rows are handled ROWS
+/// at a time, which bounds the size of the stack array of partial results.
+MFEM_HOST_DEVICE inline void HostGemvN(const int m, const int n,
+                                       const real_t *A, const real_t *x,
+                                       real_t *y, const real_t alpha,
+                                       const real_t beta)
+{
+   constexpr int ROWS = 64;
+   for (int i0 = 0; i0 < m; i0 += ROWS)
+   {
+      const int nr = (m - i0 < ROWS) ? m - i0 : ROWS;
+      real_t dot[ROWS];
+      for (int i = 0; i < nr; i++) { dot[i] = 0.0; }
+      for (int j = 0; j < n; j++)
+      {
+         const real_t x_j = x[j];
+         const real_t *A_j = A + i0 + static_cast<size_t>(m) * j;
+         for (int i = 0; i < nr; i++) { dot[i] += A_j[i] * x_j; }
+      }
+      for (int i = 0; i < nr; i++)
+      {
+         real_t &y_i = y[i0 + i];
+         y_i = (beta == 0.0) ? alpha * dot[i] : alpha * dot[i] + beta * y_i;
+      }
+   }
+}
+
+/// y = alpha A^T x + beta y (y is not read when beta == 0) for a column-major
+/// m x n matrix @a A: one dot product per column of A. Each dot product keeps
+/// SUMS partial sums, of the entries j with the same j % SUMS, so that
+/// consecutive additions do not depend on each other and vectorize; they are
+/// added as (s0 + s1) + (s2 + s3), followed by the remaining m % SUMS entries.
+MFEM_HOST_DEVICE inline void HostGemvT(const int m, const int n,
+                                       const real_t *A, const real_t *x,
+                                       real_t *y, const real_t alpha,
+                                       const real_t beta)
+{
+   constexpr int SUMS = 4;
+   for (int i = 0; i < n; i++)
+   {
+      const real_t *A_i = A + static_cast<size_t>(m) * i;
+      real_t sum[SUMS] = {0.0, 0.0, 0.0, 0.0};
+      int j = 0;
+      for (; j + SUMS <= m; j += SUMS)
+      {
+         for (int s = 0; s < SUMS; s++) { sum[s] += A_i[j + s] * x[j + s]; }
+      }
+      real_t dot = (sum[0] + sum[1]) + (sum[2] + sum[3]);
+      for (; j < m; j++) { dot += A_i[j] * x[j]; }
+      real_t &y_i = y[i];
+      y_i = (beta == 0.0) ? alpha * dot : alpha * dot + beta * y_i;
+   }
+}
 
 /// Matrices with m, n <= 32. A whole matrix is handled by one row of threads,
 /// and several matrices share a block of about BLOCK threads (fewer if the
@@ -326,9 +398,9 @@ struct GemvGatherIO
 /// sizes m and n are used with T_MAX as the bound. The loops always run to the
 /// compile-time bound (with a guard in the runtime case) so that they unroll
 /// fully and the row stays in registers.
-/// (On a GTX 1070, issuing all the loads before the barrier and using blocks of
-/// about 64 rather than 128 threads each raised the Trans bandwidth for n = 18
-/// to 31 from 170-195 to 205-210 GB/s.)
+/// (In tuning runs, issuing all the loads before the barrier and using blocks
+/// of about 64 rather than 128 threads gave the fastest Trans kernel for n = 18
+/// to 31.)
 template <bool TR, int T_M, int T_N, int T_MAX, int BLOCK, class IO>
 void SmallGemv(const int m_, const int n_, const int n_mat, const real_t *A,
                const IO io)
@@ -418,7 +490,8 @@ void SmallSquareGemvIO(const int n, const int n_mat, const real_t *A,
    else { SmallSquareGemvIO<TR, BLOCK, N + 1>(n, n_mat, A, io); }
 }
 
-/// SmallSquareGemvIO for contiguous element vectors.
+/// SmallSquareGemvIO for contiguous element vectors (used by the tuner,
+/// config/tune_batched_gemv.cpp).
 template <bool TR, int BLOCK>
 void SmallSquareGemv(const int n, const int n_mat, const real_t *A,
                      const real_t *x, real_t *y, const real_t alpha,
@@ -468,10 +541,9 @@ void MediumGemvN(const int m, const int n, const int n_mat, const real_t *A,
 /// of G lanes share a column, each lane summing a strided subset of its rows,
 /// so that the loads of a group are contiguous; the partial sums are added in
 /// shared memory.
-/// (On a GTX 1070, G = 8 with NT = 128 measured fastest for n up to about 88;
-/// above that, G = 16 with NT = 256 is as fast or faster, and avoids a drop
-/// from about 210 to 150-175 GB/s that G = 8 with NT = 128 shows for n = 121 to
-/// 127.)
+/// (In tuning runs, G = 8 with NT = 128 was fastest for n up to about 88; above
+/// that, G = 16 with NT = 256 was as fast or faster and avoided a drop in
+/// bandwidth that G = 8 with NT = 128 showed for n = 121 to 127.)
 template <int T_MAX, int G, int NT, class IO>
 void MediumGemvT(const int m, const int n, const int n_mat, const real_t *A,
                  const IO io)
@@ -540,7 +612,8 @@ void MediumGemvNSizedIO(const int m, const int n, const int n_mat,
    else { MediumGemvN<128, ROUND, BLOCK>(m, n, n_mat, A, io); }
 }
 
-/// MediumGemvNSizedIO for contiguous element vectors.
+/// MediumGemvNSizedIO for contiguous element vectors (used by the tuner,
+/// config/tune_batched_gemv.cpp).
 template <int ROUND, int BLOCK>
 void MediumGemvNSized(const int m, const int n, const int n_mat,
                       const real_t *A, const real_t *x, real_t *y,
@@ -562,7 +635,8 @@ void MediumGemvTSizedIO(const int m, const int n, const int n_mat,
    else { MediumGemvT<128, G, NT>(m, n, n_mat, A, io); }
 }
 
-/// MediumGemvTSizedIO for contiguous element vectors.
+/// MediumGemvTSizedIO for contiguous element vectors (used by the tuner,
+/// config/tune_batched_gemv.cpp).
 template <int G, int NT>
 void MediumGemvTSized(const int m, const int n, const int n_mat,
                       const real_t *A, const real_t *x, real_t *y,
@@ -574,7 +648,7 @@ void MediumGemvTSized(const int m, const int n, const int n_mat,
 
 /// Run the kernel that P selects for op(A_e) with A_e of size m x n, reading
 /// x_e and writing the result through @a io (GemvContiguousIO or
-/// GemvRestrictionIO). Returns false if no kernel applies (max(m, n) > 128).
+/// GemvGatherIO). Returns false if no kernel applies (max(m, n) > 128).
 template <typename P = DefaultGemvParams, class IO>
 bool DeviceGemvIO(bool tr, int m, int n, int n_mat, const real_t *A,
                   const IO io)

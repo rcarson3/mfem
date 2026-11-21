@@ -9,8 +9,9 @@
 // terms of the BSD-3 license. We welcome feedback and contributions, see file
 // CONTRIBUTING.md for details.
 
-// Implementations of classes FABilinearFormExtension, EABilinearFormExtension,
-// PABilinearFormExtension and MFBilinearFormExtension.
+// Implementations of classes FANonlinearFormExtension,
+// EANonlinearFormExtension, PANonlinearFormExtension and
+// MFNonlinearFormExtension.
 
 #include "nonlinearform.hpp"
 #include "restriction.hpp"
@@ -22,7 +23,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <vector>
 
 namespace mfem
 {
@@ -130,9 +130,6 @@ void PANonlinearFormExtension::PAGradient::AssembleGrad(const Vector &g)
    }
 }
 
-// With a single domain integrator and an ElementRestriction, let the integrator
-// apply the gradient through the restriction (NonlinearFormIntegrator::
-// MultGradPARestricted) if it can; returns false otherwise.
 bool PANonlinearFormExtension::PAGradient::RestrictedMult(const Vector &x,
                                                           Vector &y,
                                                           bool transpose) const
@@ -193,62 +190,171 @@ void PANonlinearFormExtension::PAGradient::Update()
    height = width = ext.Height();
 }
 
-bool EANodeBlockMatrix::Setup(const ElementRestriction &er, int ndof_elem,
-                              int nelem, int nodes, bool by_vdim)
+namespace internal
 {
-   nd = ndof_elem; ne = nelem; ndofs = nodes; byvdim = by_vdim; ready = false;
-   const int *gm = er.GatherMap().HostRead();
-   for (int i = 0; i < nd * ne; i++) { if (gm[i] < 0) { return false; } }
 
-   // Block columns of each row: the nodes sharing an element with it
-   std::vector<std::vector<int>> rows(ndofs);
+/** @brief Sparse matrix of 3x3 node blocks of the local L-vector, summed from
+    the element matrices of an element-assembled gradient; see
+    NonlinearForm::UseNodeBlockGradient(). */
+/** Block row i and block column j are nodes (scalar dofs) of a
+    FiniteElementSpace of vdim 3; block (i, j) couples the 3 components of node
+    j (input) to those of node i (output), and entry (c, d) of the block is
+    stored at m = c + 3 d (column-major).
+
+    The constructor builds, on the host, the block sparsity and, for every
+    block, the list of element-matrix blocks that add up to it, in element
+    order. Assemble() sums each block over its list in that order, one thread
+    per block entry and without atomics, so the result does not depend on the
+    order in which the threads run.
+
+    The block values are stored in sliced ELLPACK order. Rows are grouped in
+    slices of W = slice_width consecutive rows. Every row of slice s is padded
+    to the length of the longest row in the slice, and the slice stores its
+    blocks position by position: position kk of all its W rows, then position
+    kk + 1, and so on. Thus the kk-th block of row i, in slice s = i / W at
+    lane l = i % W, is at block position
+       p = slice_offsets[s] + kk W + l,
+    and entry m of that block is
+       values[9 slice_offsets[s] + (9 kk + m) W + l].
+    On a GPU, W = 32 (GPU_SLICE_WIDTH), so that consecutive threads, one per
+    row, read consecutive values; this is only a choice for fast memory access
+    and does not depend on the warp size. On the host, W = 1, which is block
+    CSR. Padding positions have column -1 and zero values. */
+class NodeBlockMatrix : public Operator
+{
+public:
+   /// Build the block structure of the space @a fes with restriction @a er.
+   NodeBlockMatrix(const FiniteElementSpace &fes, const ElementRestriction &er);
+
+   /// Sum the blocks from the element matrices @a ea_data(trial, test, elem).
+   void Assemble(const Vector &ea_data);
+
+   /// y = A x; @a x and @a y are L-vectors.
+   void Mult(const Vector &x, Vector &y) const override
+   { Apply(x, y, false); }
+
+   /// y = A^T x; @a x and @a y are L-vectors.
+   void MultTranspose(const Vector &x, Vector &y) const override
+   { Apply(x, y, true); }
+
+   /// The diagonal of the matrix, as an L-vector.
+   void AssembleDiagonal(Vector &diag) const override;
+
+   /// y = A x, or y = A^T x if @a transpose. (Public only because CUDA does
+   /// not allow device lambdas in private member functions.)
+   void Apply(const Vector &x, Vector &y, bool transpose) const;
+
+   /// Slice width W on a GPU: consecutive threads read consecutive values.
+   static constexpr int GPU_SLICE_WIDTH = 32;
+
+private:
+   int nnodes;          ///< Number of nodes (block rows and columns).
+   int nd;              ///< Nodes per element.
+   bool by_vdim;        ///< L-vectors ordered by vdim (3 i + c) or by nodes.
+   int slice_width = 1; ///< W, see the class documentation.
+
+   // Assemble(): the contributions to block k (in block CSR order) are
+   // entries contrib_offsets[k] to contrib_offsets[k + 1] - 1 of
+   // contrib_elem (the element) and contrib_pair (test node a + nd * trial
+   // node b within the element); value_base[k] is the index in #values of
+   // entry 0 of block k.
+   Array<int> contrib_offsets, contrib_elem, contrib_pair, value_base;
+
+   // Apply(): sliced ELLPACK structure (see the class documentation):
+   // slice_offsets (number of slices + 1, in block positions), and for each
+   // block position its column node (-1 for padding) and the value base of
+   // the transposed block (block (j, i) for the block (i, j) there).
+   Array<int> slice_offsets, sell_col, sell_transposed_base;
+
+   /// Value base of each row's diagonal block, -1 for a node of no element.
+   Array<int> diag_value_base;
+
+   /// The block values, sliced ELLPACK order.
+   Vector values;
+};
+
+namespace
+{
+
+/// Block position (index of sell_col) of the block at position @a kk of row
+/// @a i, see the NodeBlockMatrix documentation.
+MFEM_HOST_DEVICE inline int SellPosition(const int *slice_offsets,
+                                         const int slice_width, const int i,
+                                         const int kk)
+{
+   const int s = i / slice_width, lane = i % slice_width;
+   return slice_offsets[s] + kk * slice_width + lane;
+}
+
+/// Index in NodeBlockMatrix::values of entry 0 of the block at position @a kk
+/// of row @a i; entry m is at that index + m * @a slice_width.
+MFEM_HOST_DEVICE inline int SellValueBase(const int *slice_offsets,
+                                          const int slice_width, const int i,
+                                          const int kk)
+{
+   const int s = i / slice_width, lane = i % slice_width;
+   return 9 * slice_offsets[s] + 9 * kk * slice_width + lane;
+}
+
+/// The node graph: row i lists, in increasing order, the nodes that share an
+/// element with node i (including i itself, if i belongs to an element).
+/// Built with Table products: nodes -> elements -> nodes.
+void BuildNodeGraph(const int *gather_map, int nd, int ne, int nnodes,
+                    Table &node_node)
+{
+   Table elem_node;
+   elem_node.MakeI(ne);
+   for (int e = 0; e < ne; e++) { elem_node.AddColumnsInRow(e, nd); }
+   elem_node.MakeJ();
    for (int e = 0; e < ne; e++)
    {
-      for (int a = 0; a < nd; a++)
-      {
-         std::vector<int> &row = rows[gm[a + nd * e]];
-         for (int b = 0; b < nd; b++) { row.push_back(gm[b + nd * e]); }
-      }
+      elem_node.AddConnections(e, gather_map + nd * e, nd);
    }
-   row_ptr.SetSize(ndofs + 1);
-   row_ptr.HostWrite();
-   row_ptr[0] = 0;
-   for (int i = 0; i < ndofs; i++)
+   elem_node.ShiftUpI();
+   Table node_elem;
+   Transpose(elem_node, node_elem, nnodes);
+   Mult(node_elem, elem_node, node_node);
+   node_node.SortRows();
+}
+
+/// Index (block CSR order) of block (i, j) in the sorted node graph.
+int BlockIndex(const Table &node_node, int i, int j)
+{
+   const int *row = node_node.GetJ();
+   const int *begin = row + node_node.GetI()[i];
+   const int *end = row + node_node.GetI()[i + 1];
+   return static_cast<int>(std::lower_bound(begin, end, j) - row);
+}
+
+} // anonymous namespace
+
+NodeBlockMatrix::NodeBlockMatrix(const FiniteElementSpace &fes,
+                                 const ElementRestriction &er)
+   : Operator(fes.GetVSize())
+{
+   MFEM_VERIFY(fes.GetVDim() == 3, "the node-block gradient needs a "
+               "FiniteElementSpace of vdim 3");
+   nnodes = fes.GetNDofs();
+   nd = fes.GetTypicalFE()->GetDof();
+   by_vdim = fes.GetOrdering() == Ordering::byVDIM;
+   const int ne = fes.GetNE();
+   const int *gm = er.GatherMap().HostRead();
+   for (int i = 0; i < nd * ne; i++)
    {
-      std::vector<int> &row = rows[i];
-      std::sort(row.begin(), row.end());
-      row.erase(std::unique(row.begin(), row.end()), row.end());
-      row_ptr[i + 1] = row_ptr[i] + static_cast<int>(row.size());
-   }
-   const int nblocks = row_ptr[ndofs];
-   col.SetSize(nblocks);
-   col.HostWrite();
-   diag_slot.SetSize(ndofs);
-   diag_slot.HostWrite();
-   int *h_colw = col.HostWrite();
-   for (int i = 0; i < ndofs; i++)
-   {
-      std::copy(rows[i].begin(), rows[i].end(), h_colw + row_ptr[i]);
-   }
-   const int *h_col = col.HostRead();
-   auto slot = [&](int i, int j)
-   {
-      const int *begin = h_col + row_ptr[i], *end = h_col + row_ptr[i + 1];
-      return static_cast<int>(std::lower_bound(begin, end, j) - h_col);
-   };
-   transposed.SetSize(nblocks);
-   transposed.HostWrite();
-   for (int i = 0; i < ndofs; i++)
-   {
-      // a node of no element has no blocks (and no diagonal block)
-      diag_slot[i] = (row_ptr[i] < row_ptr[i + 1]) ? slot(i, i) : -1;
-      for (int k = row_ptr[i]; k < row_ptr[i + 1]; k++)
-      {
-         transposed[k] = slot(h_col[k], i);
-      }
+      MFEM_VERIFY(gm[i] >= 0, "the node-block gradient does not support dofs "
+                  "of negative orientation");
    }
 
-   // Contributions of every block, in element order
+   // 1. Block sparsity, in block CSR order: the blocks of row i are those of
+   //    node_node's row i, with indices I[i] to I[i + 1] - 1.
+   Table node_node;
+   BuildNodeGraph(gm, nd, ne, nnodes, node_node);
+   const int *I = node_node.GetI(), *J = node_node.GetJ();
+   const int nblocks = node_node.Size_of_connections();
+
+   // 2. Contributions of every block, in element order: for every element e
+   //    and test and trial nodes a, b of it, block (gm(a, e), gm(b, e)) gets
+   //    the (a, b) block of e's matrix.
    Array<int> count(nblocks);
    count = 0;
    for (int e = 0; e < ne; e++)
@@ -257,21 +363,18 @@ bool EANodeBlockMatrix::Setup(const ElementRestriction &er, int ndof_elem,
       {
          for (int b = 0; b < nd; b++)
          {
-            count[slot(gm[a + nd * e], gm[b + nd * e])]++;
+            count[BlockIndex(node_node, gm[a + nd * e], gm[b + nd * e])]++;
          }
       }
    }
-   contrib_ptr.SetSize(nblocks + 1);
-   contrib_ptr.HostWrite();
-   contrib_ptr[0] = 0;
+   contrib_offsets.SetSize(nblocks + 1);
+   contrib_offsets[0] = 0;
    for (int k = 0; k < nblocks; k++)
    {
-      contrib_ptr[k + 1] = contrib_ptr[k] + count[k];
+      contrib_offsets[k + 1] = contrib_offsets[k] + count[k];
    }
-   contrib_elem.SetSize(contrib_ptr[nblocks]);
-   contrib_elem.HostWrite();
-   contrib_pair.SetSize(contrib_ptr[nblocks]);
-   contrib_pair.HostWrite();
+   contrib_elem.SetSize(contrib_offsets[nblocks]);
+   contrib_pair.SetSize(contrib_offsets[nblocks]);
    count = 0;
    for (int e = 0; e < ne; e++)
    {
@@ -279,129 +382,124 @@ bool EANodeBlockMatrix::Setup(const ElementRestriction &er, int ndof_elem,
       {
          for (int b = 0; b < nd; b++)
          {
-            const int k = slot(gm[a + nd * e], gm[b + nd * e]);
-            const int p = contrib_ptr[k] + count[k]++;
+            const int k = BlockIndex(node_node, gm[a + nd * e], gm[b + nd * e]);
+            const int p = contrib_offsets[k] + count[k]++;
             contrib_elem[p] = e;
             contrib_pair[p] = a + nd * b;
          }
       }
    }
-   // Sliced ELL layout of the blocks
-   C = Device::Allows(Backend::DEVICE_MASK) ? 32 : 1;
-   const int nslices = (ndofs + C - 1) / C;
-   slice_ptr.SetSize(nslices + 1);
-   slice_ptr.HostWrite();
-   slice_ptr[0] = 0;
-   for (int sl = 0; sl < nslices; sl++)
+
+   // 3. Sliced ELLPACK layout: slice lengths, then the column, value base and
+   //    transposed block of every position.
+   slice_width = Device::Allows(Backend::DEVICE_MASK) ? GPU_SLICE_WIDTH : 1;
+   const int nslices = (nnodes + slice_width - 1) / slice_width;
+   slice_offsets.SetSize(nslices + 1);
+   slice_offsets[0] = 0;
+   for (int s = 0; s < nslices; s++)
    {
       int len = 0;
-      for (int i = sl * C; i < std::min(ndofs, (sl + 1) * C); i++)
+      for (int i = s * slice_width;
+           i < std::min(nnodes, (s + 1) * slice_width); i++)
       {
-         len = std::max(len, row_ptr[i + 1] - row_ptr[i]);
+         len = std::max(len, I[i + 1] - I[i]);
       }
-      slice_ptr[sl + 1] = slice_ptr[sl] + len * C;
+      slice_offsets[s + 1] = slice_offsets[s] + len * slice_width;
    }
-   const int npos = slice_ptr[nslices];
+   const int npos = slice_offsets[nslices];
    MFEM_VERIFY(npos <= std::numeric_limits<int>::max() / 9,
-               "UseNodeBlockGradient: too many blocks for int indices");
+               "too many node blocks for int indices");
+   value_base.SetSize(nblocks);
+   for (int i = 0; i < nnodes; i++)
+   {
+      for (int k = I[i]; k < I[i + 1]; k++)
+      {
+         value_base[k] = SellValueBase(slice_offsets.GetData(), slice_width,
+                                       i, k - I[i]);
+      }
+   }
    sell_col.SetSize(npos);
-   sell_col.HostWrite();
    sell_col = -1;
-   sell_tr.SetSize(npos);
-   sell_tr.HostWrite();
-   sell_tr = 0;
-   vbase.SetSize(nblocks);
-   vbase.HostWrite();
-   diag_base.SetSize(ndofs);
-   diag_base.HostWrite();
-   auto pos_of = [&](int i, int kk)
-   { return slice_ptr[i / C] + kk * C + i % C; };
-   auto base_of = [&](int i, int kk)
-   { return 9 * slice_ptr[i / C] + 9 * kk * C + i % C; };
-   for (int i = 0; i < ndofs; i++)
+   sell_transposed_base.SetSize(npos);
+   sell_transposed_base = 0;
+   diag_value_base.SetSize(nnodes);
+   for (int i = 0; i < nnodes; i++)
    {
-      for (int k = row_ptr[i]; k < row_ptr[i + 1]; k++)
+      for (int k = I[i]; k < I[i + 1]; k++)
       {
-         vbase[k] = base_of(i, k - row_ptr[i]);
+         const int p = SellPosition(slice_offsets.GetData(), slice_width, i,
+                                    k - I[i]);
+         sell_col[p] = J[k];
+         sell_transposed_base[p] = value_base[BlockIndex(node_node, J[k], i)];
       }
+      // A node of no element has no blocks, so no diagonal block either.
+      diag_value_base[i] = (I[i] < I[i + 1]) ?
+                           value_base[BlockIndex(node_node, i, i)] : -1;
    }
-   for (int i = 0; i < ndofs; i++)
-   {
-      for (int k = row_ptr[i]; k < row_ptr[i + 1]; k++)
-      {
-         const int p = pos_of(i, k - row_ptr[i]);
-         sell_col[p] = h_col[k];
-         sell_tr[p] = vbase[transposed[k]];
-      }
-      diag_base[i] = (diag_slot[i] >= 0) ? vbase[diag_slot[i]] : -1;
-   }
-   vals.SetSize(9 * npos, Device::GetMemoryType());
-   vals.UseDevice(true);
-   vals = 0.0; // padding stays zero
-   ready = true;
-   return true;
+   values.SetSize(9 * npos, Device::GetMemoryType());
+   values.UseDevice(true);
+   values = 0.0; // the padding stays zero
 }
 
-void EANodeBlockMatrix::Assemble(const Vector &ea_data)
+void NodeBlockMatrix::Assemble(const Vector &ea_data)
 {
-   const int n = 3 * nd, nd_ = nd;
-   const auto d_ptr = contrib_ptr.Read();
+   const int n = 3 * nd, nd_elem = nd, w = slice_width;
+   const int ne = ea_data.Size() / (n * n);
+   const auto d_offsets = contrib_offsets.Read();
    const auto d_elem = contrib_elem.Read();
    const auto d_pair = contrib_pair.Read();
-   const real_t *d_ea = ea_data.Read();
-   const auto d_vbase = vbase.Read();
-   const int lanes = C;
-   real_t *d_vals = vals.ReadWrite();
+   const auto d_base = value_base.Read();
+   const auto A = Reshape(ea_data.Read(), n, n, ne);
+   real_t *d_values = values.ReadWrite();
+   // One thread per block entry: block k, entry (c, d) with r = c + 3 d.
    // Entry (c, d) of the block of test node a and trial node b of element e is
-   // ea_data(b + nd d, a + nd c, e)
-   mfem::forall(9 * col.Size(), [=] MFEM_HOST_DEVICE (int idx)
+   // A(b + nd d, a + nd c, e), since ea_data is (trial, test, elem).
+   mfem::forall(9 * value_base.Size(), [=] MFEM_HOST_DEVICE (int idx)
    {
       const int k = idx / 9, r = idx % 9, c = r % 3, d = r / 3;
       real_t sum = 0.0;
-      for (int p = d_ptr[k]; p < d_ptr[k + 1]; p++)
+      for (int p = d_offsets[k]; p < d_offsets[k + 1]; p++)
       {
-         const int a = d_pair[p] % nd_, b = d_pair[p] / nd_;
-         const size_t off = static_cast<size_t>(d_elem[p]) * n * n +
-                            static_cast<size_t>(b + nd_ * d) +
-                            static_cast<size_t>(n) * (a + nd_ * c);
-         sum += d_ea[off];
+         const int a = d_pair[p] % nd_elem, b = d_pair[p] / nd_elem;
+         sum += A(b + nd_elem * d, a + nd_elem * c, d_elem[p]);
       }
-      d_vals[d_vbase[k] + (c + 3 * d) * lanes] = sum;
+      d_values[d_base[k] + r * w] = sum;
    });
 }
 
-void EANodeBlockMatrix::Mult(const Vector &x, Vector &y, bool transpose) const
+void NodeBlockMatrix::Apply(const Vector &x, Vector &y, bool transpose) const
 {
-   const int nodes = ndofs, lanes = C;
-   const bool t = byvdim;
-   const auto d_sptr = slice_ptr.Read();
+   const int nn = nnodes, w = slice_width;
+   const bool t = by_vdim;
+   const auto d_slice = slice_offsets.Read();
    const auto d_col = sell_col.Read();
-   const auto d_tr = sell_tr.Read();
-   const real_t *d_vals = vals.Read();
-   const auto X = Reshape(x.Read(), t ? 3 : nodes, t ? nodes : 3);
-   auto Y = Reshape(y.Write(), t ? 3 : nodes, t ? nodes : 3);
-   mfem::forall(nodes, [=] MFEM_HOST_DEVICE (int i)
+   const auto d_transposed = sell_transposed_base.Read();
+   const real_t *d_values = values.Read();
+   // Component c of node i is X(c, i) when ordered by vdim, X(i, c) otherwise.
+   const auto X = Reshape(x.Read(), t ? 3 : nn, t ? nn : 3);
+   auto Y = Reshape(y.Write(), t ? 3 : nn, t ? nn : 3);
+   mfem::forall(nn, [=] MFEM_HOST_DEVICE (int i)
    {
-      const int sl = i / lanes, lane = i % lanes;
-      const int len = (d_sptr[sl + 1] - d_sptr[sl]) / lanes;
+      const int s = i / w;
+      const int len = (d_slice[s + 1] - d_slice[s]) / w;
       real_t sum[3] = {0.0, 0.0, 0.0};
       for (int kk = 0; kk < len; kk++)
       {
-         const int p = d_sptr[sl] + kk * lanes + lane;
+         const int p = SellPosition(d_slice, w, i, kk);
          const int j = d_col[p];
-         if (j < 0) { continue; }
-         const real_t xj[3] = {X(t ? 0 : j, t ? j : 0), X(t ? 1 : j, t ? j : 1),
-                               X(t ? 2 : j, t ? j : 2)
-                              };
-         // A^T: block (i, j) of A^T is block (j, i) of A, transposed
-         const int base = transpose ? d_tr[p] :
-                          9 * d_sptr[sl] + 9 * kk * lanes + lane;
+         if (j < 0) { continue; } // padding
+         real_t x_j[3];
+         for (int d = 0; d < 3; d++) { x_j[d] = X(t ? d : j, t ? j : d); }
+         // Block (i, j) of A^T is block (j, i) of A, transposed: entry (c, d)
+         // of it is entry (d, c) of block (j, i), at m = d + 3 c.
+         const int base = transpose ? d_transposed[p]
+                          : SellValueBase(d_slice, w, i, kk);
          for (int c = 0; c < 3; c++)
          {
             for (int d = 0; d < 3; d++)
             {
                const int m = transpose ? d + 3 * c : c + 3 * d;
-               sum[c] += d_vals[base + m * lanes] * xj[d];
+               sum[c] += d_values[base + m * w] * x_j[d];
             }
          }
       }
@@ -409,52 +507,46 @@ void EANodeBlockMatrix::Mult(const Vector &x, Vector &y, bool transpose) const
    });
 }
 
-void EANodeBlockMatrix::GetDiagonal(Vector &diag) const
+void NodeBlockMatrix::AssembleDiagonal(Vector &diag) const
 {
-   const int nodes = ndofs, lanes = C;
-   const bool t = byvdim;
-   const auto d_diag = diag_base.Read();
-   const real_t *d_vals = vals.Read();
-   auto D = Reshape(diag.Write(), t ? 3 : nodes, t ? nodes : 3);
-   mfem::forall(nodes, [=] MFEM_HOST_DEVICE (int i)
+   const int nn = nnodes, w = slice_width;
+   const bool t = by_vdim;
+   const auto d_diag = diag_value_base.Read();
+   const real_t *d_values = values.Read();
+   auto D = Reshape(diag.Write(), t ? 3 : nn, t ? nn : 3);
+   mfem::forall(nn, [=] MFEM_HOST_DEVICE (int i)
    {
       for (int c = 0; c < 3; c++)
       {
+         // Entry (c, c) of the diagonal block, at m = c + 3 c.
          D(t ? c : i, t ? i : c) = (d_diag[i] >= 0) ?
-                                   d_vals[d_diag[i] + 4 * c * lanes] : 0.0;
+                                   d_values[d_diag[i] + (c + 3 * c) * w] : 0.0;
       }
    });
 }
 
-bool EANonlinearFormExtension::UsesNodeBlocks() const
-{
-   if (!nlf->GetNodeBlockGradient()) { return false; }
-   // FULL assembly builds its own matrix from the element matrices
-   if (dynamic_cast<const FANonlinearFormExtension*>(this)) { return false; }
-   if (!node_blocks_setup)
-   {
-      node_blocks_setup = true;
-      const auto *er = dynamic_cast<const ElementRestriction*>(elemR);
-      if (er && fes.GetVDim() == 3)
-      {
-         node_blocks.Setup(*er, fes.GetTypicalFE()->GetDof(), ne,
-                           fes.GetNDofs(),
-                           fes.GetOrdering() == Ordering::byVDIM);
-      }
-      MFEM_VERIFY(node_blocks.Ready(), "UseNodeBlockGradient: needs a vector "
-                  "space of dimension 3 with an ElementRestriction");
-   }
-   return true;
-}
+} // namespace internal
 
 EANonlinearFormExtension::EANonlinearFormExtension(const NonlinearForm *nlf,
                                                    const ElementDofOrdering edf_):
    PANonlinearFormExtension(nlf, edf_), eaGrad(*this)
 {
+   SetupElementData();
+}
+
+EANonlinearFormExtension::~EANonlinearFormExtension() = default;
+
+void EANonlinearFormExtension::SetupElementData()
+{
    ne = fes.GetMesh()->GetNE();
-   elemDofs = fes.GetTypicalFE()->GetDof() * fes.GetTypicalFE()->GetDim();
+   elemDofs = fes.GetTypicalFE()->GetDof() * fes.GetVDim();
    ea_data.SetSize(ne * elemDofs * elemDofs, Device::GetMemoryType());
    ea_data.UseDevice(true);
+}
+
+bool EANonlinearFormExtension::UsesNodeBlocks() const
+{
+   return nlf->UsesNodeBlockGradient();
 }
 
 EANonlinearFormExtension::EAGradient::EAGradient(const EANonlinearFormExtension
@@ -464,12 +556,22 @@ EANonlinearFormExtension::EAGradient::EAGradient(const EANonlinearFormExtension
 
 void EANonlinearFormExtension::EAGradient::AssembleGrad(const Vector &g)
 {
+   // GetGradient() zeroes ea_data; the integrators add into it.
    ext.elemR->Mult(g, ext.xe);
    for (int i = 0; i < ext.dnfi.Size(); ++i)
    {
       ext.dnfi[i]->AssembleGradEA(ext.xe, ext.fes, ext.ea_data);
    }
-   if (ext.UsesNodeBlocks()) { ext.node_blocks.Assemble(ext.ea_data); }
+   if (ext.UsesNodeBlocks())
+   {
+      if (!ext.node_blocks)
+      {
+         const auto *er = dynamic_cast<const ElementRestriction*>(ext.elemR);
+         MFEM_VERIFY(er, "the node-block gradient needs an ElementRestriction");
+         ext.node_blocks.reset(new internal::NodeBlockMatrix(ext.fes, *er));
+      }
+      ext.node_blocks->Assemble(ext.ea_data);
+   }
 }
 
 // Element matrices A(i, j, e) couple input (trial) dof i to output (test) dof
@@ -489,142 +591,128 @@ const
    BatchedLinAlg::AddMult(A, ext.xe, ext.ye, 1.0, 0.0, op);
 }
 
-// Apply the gradient element by element: gather the element's entries of x,
-// multiply by op(A_e), and add the result into y.
-//
-// On a GPU this runs the native batched gemv kernels with an input that gathers
-// x_e from x (unless MAGMA is the active batched backend). By default the
-// products are stored in the E-vector ye and summed into y by
-// ElementRestriction::MultTranspose, so the result is the same from run to run.
-// With atomic == true the kernels add the products directly into y with atomic
-// additions instead: this skips the E-vector, but the order of the additions,
-// and so the rounding of y, can change from run to run.
-//
-// On the host neither E-vector is used. Elements are visited in order, so every
-// entry of y adds the element contributions in the order
-// ElementRestriction::MultTranspose uses, and the products are those of
-// BatchedLinAlg on the host: the result is the same as that of the unfused
-// path.
-//
-// Returns false when this path does not apply.
-static bool FusedElementMult(const ElementRestriction *er,
-                             const FiniteElementSpace &fes, int ne,
-                             const Vector &ea_data, bool transpose, bool atomic,
-                             const Vector &x, Vector &ye, Vector &y)
+// The element-by-element gradient action without the input E-vector (path 2
+// of the EANonlinearFormExtension documentation): y = R^T op(A_e) R x, with
+// op(A_e) = A_e^T for Mult and A_e for MultTranspose (see ElementMult()).
+// Return false, doing nothing, when the path does not apply.
+
+// On a CUDA or HIP device: the native batched gemv kernels, with an input that
+// gathers x_e from x; the products are stored in the E-vector @a ye and summed
+// into y by ElementRestriction::MultTranspose(). With MAGMA as the
+// BatchedLinAlg backend, the user's choice of backend is kept (path 3).
+static bool FusedElementMultDevice(const ElementRestriction &er,
+                                   const FiniteElementSpace &fes, int ne,
+                                   const Vector &ea_data, bool transpose,
+                                   const Vector &x, Vector &ye, Vector &y)
 {
-   constexpr int MAX_VDOFS = 384;
-   if (er == nullptr) { return false; }
-   const int nd = fes.GetTypicalFE()->GetDof();
-   const int vd = fes.GetVDim();
-   const int n = nd * vd;
-   const int ndofs = fes.GetNDofs();
-   const bool t = (fes.GetOrdering() == Ordering::byVDIM);
-
-   if (Device::Allows(Backend::CUDA | Backend::HIP | Backend::RAJA_CUDA |
-                      Backend::RAJA_HIP))
+   namespace bg = internal::batched_gemv;
+   if (!bg::DeviceGemvEnabled() ||
+       BatchedLinAlg::GetActiveBackend() == BatchedLinAlg::MAGMA)
    {
-      namespace bg = internal::batched_gemv;
-      if (n > 128 || BatchedLinAlg::GetActiveBackend() == BatchedLinAlg::MAGMA)
-      {
-         return false;
-      }
-      const bg::GemvRestrictionMap map{er->GatherMap().Read(), nd, ndofs, vd,
-               t};
-      // Mult applies A_e^T (Op::T), MultTranspose applies A_e.
-      if (atomic)
-      {
-         y.UseDevice(true);
-         y = 0.0;
-         const bg::GemvRestrictionIO io{map, x.Read(), y.ReadWrite()};
-         return bg::DeviceGemvIO(!transpose, n, n, ne, ea_data.Read(), io);
-      }
-      const bg::GemvGatherIO io{map, x.Read(), ye.Write()};
-      if (!bg::DeviceGemvIO(!transpose, n, n, ne, ea_data.Read(), io))
-      {
-         return false;
-      }
-      er->MultTranspose(ye, y);
-      return true;
+      return false;
    }
-   if (Device::Allows(Backend::DEVICE_MASK) || n > MAX_VDOFS) { return false; }
+   const int nd = fes.GetTypicalFE()->GetDof();
+   const int n = nd * fes.GetVDim();
+   const bg::GemvRestrictionMap map{er.GatherMap().Read(), nd, fes.GetNDofs(),
+                                    fes.GetVDim(),
+                                    fes.GetOrdering() == Ordering::byVDIM};
+   const bg::GemvGatherIO io{map, x.Read(), ye.Write()};
+   // DeviceGemvIO() returns false, launching nothing, for n > 128.
+   if (!bg::DeviceGemvIO(!transpose, n, n, ne, ea_data.Read(), io))
+   {
+      return false;
+   }
+   er.MultTranspose(ye, y);
+   return true;
+}
 
-   auto d_gm = er->GatherMap().Read();
-   auto d_A = Reshape(ea_data.Read(), n, n, ne);
-   auto d_x = Reshape(x.Read(), t ? vd : ndofs, t ? ndofs : vd);
+// On the host, without OpenMP: one element after another, gather x_e, compute
+// op(A_e) x_e with the host kernels of BatchedLinAlg, and add the result into
+// y, without either E-vector. Every entry of y then adds its element
+// contributions in element order, as ElementRestriction::MultTranspose() does,
+// and the products are those of BatchedLinAlg, so the result is the same as
+// that of path 3. With OpenMP the elements would run in parallel, so that order
+// would be lost; path 3 is used instead.
+static bool FusedElementMultHost(const ElementRestriction &er,
+                                 const FiniteElementSpace &fes, int ne,
+                                 const Vector &ea_data, bool transpose,
+                                 const Vector &x, Vector &y)
+{
+   // The element vectors live on the stack: at most MAX_VDOFS entries, enough
+   // for a hexahedron of order 4 with 3 components (375). Larger elements use
+   // path 3.
+   constexpr int MAX_VDOFS = 384;
+   namespace bg = internal::batched_gemv;
+   const int nd = fes.GetTypicalFE()->GetDof();
+   const int n = nd * fes.GetVDim();
+   if (Device::Allows(Backend::DEVICE_MASK | Backend::OMP_MASK) ||
+       n > MAX_VDOFS)
+   {
+      return false;
+   }
+   const bg::GemvRestrictionMap map{er.GatherMap().Read(), nd,
+                                    fes.GetNDofs(), fes.GetVDim(),
+                                    fes.GetOrdering() == Ordering::byVDIM};
+   const auto A = Reshape(ea_data.Read(), n, n, ne);
+   const real_t *d_x = x.Read();
    y.UseDevice(true);
    y = 0.0;
-   auto d_y = Reshape(y.ReadWrite(), t ? vd : ndofs, t ? ndofs : vd);
-
+   real_t *d_y = y.ReadWrite();
+   const int vd = fes.GetVDim();
+   // A sequential loop on the host (OpenMP and devices are excluded above).
    mfem::forall(ne, [=] MFEM_HOST_DEVICE (int e)
    {
-      // Gather: x_e(k + c*nd) is component c of the k-th dof of element e.
+      // Entry k + c nd of the element vectors is component c of dof k; the
+      // gather map is decoded once per dof.
       real_t x_e[MAX_VDOFS], y_e[MAX_VDOFS];
       for (int k = 0; k < nd; k++)
       {
-         const int g = d_gm[k + nd*e];
-         const int l = (g >= 0) ? g : -1 - g;
-         const real_t s = (g >= 0) ? 1.0 : -1.0;
+         bool plus;
+         const int l = map.Dof(e, k, plus);
          for (int c = 0; c < vd; c++)
          {
-            x_e[k + c*nd] = s * d_x(t ? c : l, t ? l : c);
+            const real_t v = d_x[map.VectorIndex(l, c)];
+            x_e[k + c * nd] = plus ? v : -v;
          }
       }
-      if (transpose)
-      {
-         // MultTranspose: y_e = A_e x_e as a sum of columns (as in the host
-         // gemv).
-         for (int i = 0; i < n; i++) { y_e[i] = 0.0; }
-         for (int j = 0; j < n; j++)
-         {
-            const real_t x_j = x_e[j];
-            const real_t *A_j = &d_A(0, j, e);
-            for (int i = 0; i < n; i++) { y_e[i] += A_j[i] * x_j; }
-         }
-      }
-      else
-      {
-         // Mult: y_e = A_e^T x_e, one dot product per column with four partial
-         // sums (as in the host gemv).
-         for (int i = 0; i < n; i++)
-         {
-            const real_t *A_i = &d_A(0, i, e);
-            real_t sum[4] = {0.0, 0.0, 0.0, 0.0};
-            int j = 0;
-            for (; j + 4 <= n; j += 4)
-            {
-               for (int s = 0; s < 4; s++)
-               {
-                  sum[s] += A_i[j + s] * x_e[j + s];
-               }
-            }
-            real_t dot = (sum[0] + sum[1]) + (sum[2] + sum[3]);
-            for (; j < n; j++) { dot += A_i[j] * x_e[j]; }
-            y_e[i] = dot;
-         }
-      }
-      // Scatter: add into y in element order.
+      if (transpose) { bg::HostGemvN(n, n, &A(0, 0, e), x_e, y_e, 1.0, 0.0); }
+      else { bg::HostGemvT(n, n, &A(0, 0, e), x_e, y_e, 1.0, 0.0); }
       for (int k = 0; k < nd; k++)
       {
-         const int g = d_gm[k + nd*e];
-         const int l = (g >= 0) ? g : -1 - g;
-         const real_t s = (g >= 0) ? 1.0 : -1.0;
+         bool plus;
+         const int l = map.Dof(e, k, plus);
          for (int c = 0; c < vd; c++)
          {
-            AtomicAdd(d_y(t ? c : l, t ? l : c), s * y_e[k + c*nd]);
+            const real_t v = y_e[k + c * nd];
+            d_y[map.VectorIndex(l, c)] += plus ? v : -v;
          }
       }
    });
    return true;
 }
 
+static bool FusedElementMult(const Operator *elem_restrict,
+                             const FiniteElementSpace &fes, int ne,
+                             const Vector &ea_data, bool transpose,
+                             const Vector &x, Vector &ye, Vector &y)
+{
+   const auto *er = dynamic_cast<const ElementRestriction*>(elem_restrict);
+   if (er == nullptr) { return false; }
+   return FusedElementMultDevice(*er, fes, ne, ea_data, transpose, x, ye, y) ||
+          FusedElementMultHost(*er, fes, ne, ea_data, transpose, x, y);
+}
+
 void EANonlinearFormExtension::EAGradient::Mult(const Vector &x,
                                                 Vector &y) const
 {
    MFEM_PERF_SCOPE("EANonlinearFormExtension::EAGradient::Mult");
-   if (ext.UsesNodeBlocks()) { ext.node_blocks.Mult(x, y, false); return; }
-   if (FusedElementMult(dynamic_cast<const ElementRestriction*>(ext.elemR),
-                        ext.fes, ext.ne, ext.ea_data, false,
-                        ext.nlf->GetAtomicElementSums(), x, ext.ye, y))
+   if (ext.UsesNodeBlocks() && ext.node_blocks)
+   {
+      ext.node_blocks->Mult(x, y);
+      return;
+   }
+   if (FusedElementMult(ext.elemR, ext.fes, ext.ne, ext.ea_data, false, x,
+                        ext.ye, y))
    {
       return;
    }
@@ -639,10 +727,13 @@ void EANonlinearFormExtension::EAGradient::MultTranspose(const Vector &x,
                                                          Vector &y) const
 {
    MFEM_PERF_SCOPE("EANonlinearFormExtension::EAGradient::MultTranspose");
-   if (ext.UsesNodeBlocks()) { ext.node_blocks.Mult(x, y, true); return; }
-   if (FusedElementMult(dynamic_cast<const ElementRestriction*>(ext.elemR),
-                        ext.fes, ext.ne, ext.ea_data, true,
-                        ext.nlf->GetAtomicElementSums(), x, ext.ye, y))
+   if (ext.UsesNodeBlocks() && ext.node_blocks)
+   {
+      ext.node_blocks->MultTranspose(x, y);
+      return;
+   }
+   if (FusedElementMult(ext.elemR, ext.fes, ext.ne, ext.ea_data, true, x,
+                        ext.ye, y))
    {
       return;
    }
@@ -657,7 +748,11 @@ void EANonlinearFormExtension::EAGradient::AssembleDiagonal(Vector &diag) const
 {
    MFEM_ASSERT(diag.Size() == Height(),
                "Vector for holding diagonal has wrong size!");
-   if (ext.UsesNodeBlocks()) { ext.node_blocks.GetDiagonal(diag); return; }
+   if (ext.UsesNodeBlocks() && ext.node_blocks)
+   {
+      ext.node_blocks->AssembleDiagonal(diag);
+      return;
+   }
    ext.ye = 0.0;
 
    // Apply the Element Matrices
@@ -677,16 +772,13 @@ void EANonlinearFormExtension::EAGradient::AssembleDiagonal(Vector &diag) const
 void EANonlinearFormExtension::EAGradient::Update()
 {
    height = width = ext.Height();
-   ext.node_blocks_setup = false;
 }
 
 void EANonlinearFormExtension::Update()
 {
    PANonlinearFormExtension::Update();
-   ne = fes.GetMesh()->GetNE();
-   elemDofs = fes.GetTypicalFE()->GetDof() * fes.GetTypicalFE()->GetDim();
-   ea_data.SetSize(ne * elemDofs * elemDofs, Device::GetMemoryType());
-   ea_data.UseDevice(true);
+   SetupElementData();
+   node_blocks.reset();
    eaGrad.Update();
 }
 
@@ -774,6 +866,15 @@ SparseMatrix &FANonlinearFormExtension::GetGradientMatrix(const Vector &x) const
 {
    faGrad.AssembleGrad(x);
    return *mat;
+}
+
+void FANonlinearFormExtension::Update()
+{
+   EANonlinearFormExtension::Update();
+   // The sparsity of the matrix changes with the FE space.
+   delete mat;
+   mat = nullptr;
+   faGrad.Update();
 }
 
 MFNonlinearFormExtension::MFNonlinearFormExtension(const NonlinearForm *form,

@@ -120,17 +120,17 @@ public:
       {
          // E-vector layout: the dofs of each component, component by component,
          // which is also the order of the element vdofs.
-         Vector el_x(const_cast<real_t*>(h_x) + e*n, n);
+         Vector el_x(n);
+         for (int j = 0; j < n; j++) { el_x(j) = h_x[j + n*e]; }
          ElementTransformation *T = fes.GetElementTransformation(e);
          AssembleElementGrad(*fes.GetFE(e), *T, el_x, elmat);
          // ea_data(j, i, e) holds the entry of row (test dof) i and column
-         // (trial dof) j.
+         // (trial dof) j. NonlinearForm zeroes ea_data before calling this
+         // method, so the element matrices are added.
+         auto ea = Reshape(h_ea, n, n, ne);
          for (int i = 0; i < n; i++)
          {
-            for (int j = 0; j < n; j++)
-            {
-               h_ea[j + n*(i + n*e)] += elmat(i, j);
-            }
+            for (int j = 0; j < n; j++) { ea(j, i, e) += elmat(i, j); }
          }
       }
    }
@@ -138,13 +138,17 @@ public:
 
 }
 
+// The full (FA) and element (EA) assembled gradients, with and without the
+// node-block form of the EA gradient, against the legacy assembly. The element
+// matrices are assembled on the host, but the EA products run on the device
+// when one is in use.
 TEST_CASE("ParNonlinearForm full and element assembly of vector gradients",
           "[ParNonlinearForm][Parallel][GPU]")
 {
    const auto order = GENERATE(1, 2);
    const auto ordering = GENERATE(Ordering::byNODES, Ordering::byVDIM);
-   const bool atomic = GENERATE(false, true);
-   CAPTURE(order, ordering, atomic);
+   const bool node_blocks = GENERATE(false, true);
+   CAPTURE(order, ordering, node_blocks);
 
    Mesh serial_mesh = Mesh::MakeCartesian3D(3, 3, 3, Element::HEXAHEDRON);
    ParMesh mesh(MPI_COMM_WORLD, serial_mesh);
@@ -164,7 +168,7 @@ TEST_CASE("ParNonlinearForm full and element assembly of vector gradients",
    element.AddDomainIntegrator(new EAVectorConvectionNLFIntegrator);
    full.SetAssemblyLevel(AssemblyLevel::FULL, ElementDofOrdering::NATIVE);
    element.SetAssemblyLevel(AssemblyLevel::ELEMENT, ElementDofOrdering::NATIVE);
-   element.UseAtomicElementSums(atomic);
+   element.UseNodeBlockGradient(node_blocks);
    legacy.SetEssentialTrueDofs(ess_tdofs);
    full.SetEssentialTrueDofs(ess_tdofs);
    element.SetEssentialTrueDofs(ess_tdofs);
@@ -176,36 +180,113 @@ TEST_CASE("ParNonlinearForm full and element assembly of vector gradients",
    REQUIRE(A_legacy != nullptr);
    REQUIRE(A_full != nullptr);
 
-   Vector v(fes.GetTrueVSize()), y_legacy(v.Size()), y_full(v.Size());
+   // Relative difference of the products of A and B with v (B^T and A^T if
+   // transpose), in the max norm over all ranks.
+   Vector v(fes.GetTrueVSize());
    v.Randomize(2);
-   A_legacy->Mult(v, y_legacy);
-   A_full->Mult(v, y_full);
-   y_full -= y_legacy;
-   const real_t scale = GlobalLpNorm(infinity(), y_legacy.Normlinf(),
-                                     MPI_COMM_WORLD);
-   REQUIRE(GlobalLpNorm(infinity(), y_full.Normlinf(), MPI_COMM_WORLD)
-           <= 1e-12 * scale);
-
-   A_legacy->MultTranspose(v, y_legacy);
-   A_full->MultTranspose(v, y_full);
-   y_full -= y_legacy;
-   REQUIRE(GlobalLpNorm(infinity(), y_full.Normlinf(), MPI_COMM_WORLD)
-           <= 1e-12 * scale);
+   auto difference = [&](const Operator &A, const Operator &B, bool transpose)
+   {
+      Vector y_A(v.Size()), y_B(v.Size());
+      if (transpose) { A.MultTranspose(v, y_A); B.MultTranspose(v, y_B); }
+      else { A.Mult(v, y_A); B.Mult(v, y_B); }
+      const real_t scale = GlobalLpNorm(infinity(), y_A.Normlinf(),
+                                        MPI_COMM_WORLD);
+      y_B -= y_A;
+      return GlobalLpNorm(infinity(), y_B.Normlinf(), MPI_COMM_WORLD) / scale;
+   };
+   REQUIRE(difference(*A_legacy, *A_full, false) <= 1e-12);
+   REQUIRE(difference(*A_legacy, *A_full, true) <= 1e-12);
 
    // The element-assembled gradient applies the same matrix without forming it.
    Operator &A_element = element.GetGradient(x);
-   Vector y_element(v.Size());
-   A_legacy->Mult(v, y_legacy);
-   A_element.Mult(v, y_element);
-   y_element -= y_legacy;
-   REQUIRE(GlobalLpNorm(infinity(), y_element.Normlinf(), MPI_COMM_WORLD)
-           <= 1e-12 * scale);
+   REQUIRE(difference(*A_legacy, A_element, false) <= 1e-12);
+   REQUIRE(difference(*A_legacy, A_element, true) <= 1e-12);
 
-   A_legacy->MultTranspose(v, y_legacy);
-   A_element.MultTranspose(v, y_element);
-   y_element -= y_legacy;
-   REQUIRE(GlobalLpNorm(infinity(), y_element.Normlinf(), MPI_COMM_WORLD)
-           <= 1e-12 * scale);
+   // And has the same diagonal (1 at the essential dofs in both).
+   Vector d_legacy(v.Size()), d_element(v.Size());
+   A_legacy->GetDiag(d_legacy);
+   A_element.AssembleDiagonal(d_element);
+   d_element -= d_legacy;
+   REQUIRE(GlobalLpNorm(infinity(), d_element.Normlinf(), MPI_COMM_WORLD) <=
+           1e-12 * GlobalLpNorm(infinity(), d_legacy.Normlinf(),
+                                MPI_COMM_WORLD));
 }
 
 #endif // MFEM_USE_MPI
+
+namespace
+{
+
+// VectorConvectionNLFIntegrator that applies its partially assembled gradient
+// through NonlinearFormIntegrator::MultGradPARestricted(), with the same
+// operations as the default path, and records how it was called. Its
+// transposed action returns 2 x, so that the test can tell it was used.
+class RestrictedVectorConvectionNLFIntegrator :
+   public VectorConvectionNLFIntegrator
+{
+public:
+   mutable int calls = 0;
+   mutable bool last_transpose = false;
+
+   bool MultGradPARestricted(const ElementRestriction &er, const Vector &x,
+                             Vector &ye, Vector &y,
+                             bool transpose) const override
+   {
+      calls++;
+      last_transpose = transpose;
+      if (transpose)
+      {
+         y = x;
+         y *= 2.0;
+         return true;
+      }
+      Vector xe(ye.Size());
+      er.Mult(x, xe);
+      ye = 0.0;
+      AddMultGradPA(xe, ye);
+      er.MultTranspose(ye, y);
+      return true;
+   }
+};
+
+}
+
+TEST_CASE("NonlinearForm partially assembled gradient through the element "
+          "restriction", "[NonlinearForm][PartialAssembly]")
+{
+   Mesh mesh = Mesh::MakeCartesian3D(2, 2, 2, Element::HEXAHEDRON);
+   const int dim = mesh.Dimension();
+   H1_FECollection fec(2, dim);
+   FiniteElementSpace fes(&mesh, &fec, dim);
+
+   NonlinearForm plain(&fes), restricted(&fes);
+   plain.AddDomainIntegrator(new VectorConvectionNLFIntegrator);
+   auto *integ = new RestrictedVectorConvectionNLFIntegrator;
+   restricted.AddDomainIntegrator(integ);
+   plain.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   restricted.SetAssemblyLevel(AssemblyLevel::PARTIAL);
+   plain.Setup();
+   restricted.Setup();
+
+   Vector x(fes.GetTrueVSize()), v(fes.GetTrueVSize());
+   x.Randomize(1);
+   v.Randomize(2);
+   Operator &A_plain = plain.GetGradient(x);
+   Operator &A_restricted = restricted.GetGradient(x);
+
+   // Mult goes through the hook and gives the same result as the E-vector path.
+   Vector y_plain(v.Size()), y_restricted(v.Size());
+   A_plain.Mult(v, y_plain);
+   A_restricted.Mult(v, y_restricted);
+   REQUIRE(integ->calls == 1);
+   REQUIRE_FALSE(integ->last_transpose);
+   y_restricted -= y_plain;
+   REQUIRE(y_restricted.Normlinf() == MFEM_Approx(0.0));
+
+   // MultTranspose passes transpose = true and returns the hook's result.
+   A_restricted.MultTranspose(v, y_restricted);
+   REQUIRE(integ->calls == 2);
+   REQUIRE(integ->last_transpose);
+   y_restricted.Add(-2.0, v);
+   REQUIRE(y_restricted.Normlinf() == MFEM_Approx(0.0));
+}

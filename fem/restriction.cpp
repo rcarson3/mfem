@@ -167,9 +167,10 @@ void ElementRestriction::TAddMultTranspose(const Vector& x, Vector& y) const
    auto d_indices = indices.Read();
    auto d_x = Reshape(x.Read(), nd, vd, ne);
    auto d_y = Reshape(ADD ? y.ReadWrite() : y.Write(), t?vd:ndofs, t?ndofs:vd);
-   // For up to 3 components, each element entry of the dof is decoded once and
-   // added to all components; each component sums the entries in the same order
-   // as the general loop below.
+   // For up to MAX_VD components, each thread reads the list of element
+   // entries of its dof once and adds every entry to all the components
+   // together; the general loop below reads the list once per component. Both
+   // add the entries in the same order, so the results are identical.
    constexpr int MAX_VD = 3;
    if (vd <= MAX_VD)
    {

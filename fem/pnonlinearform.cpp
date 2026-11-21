@@ -362,10 +362,11 @@ Operator &ParNonlinearForm::GetGradient(const Vector &x) const
 
    if (fa_ext)
    {
-      // Full assembly: the local gradient is assembled from the integrators'
-      // element matrices, on the device when one is in use.
-      MFEM_VERIFY(fnfi.Size() == 0,
-                  "Full assembly does not support interior face integrators");
+      // Full assembly: the local gradient is assembled from the domain
+      // integrators' element matrices (on the device when one is in use, see
+      // FANonlinearFormExtension) and handed to hypre.
+      MFEM_VERIFY(fnfi.Size() == 0 && bnfi.Size() == 0,
+                  "Full assembly supports domain integrators only");
       SparseMatrix &A_local = fa_ext->GetGradientMatrix(Prolongate(x));
       dA.MakeSquareBlockDiag(pfes->GetComm(), pfes->GlobalVSize(),
                              pfes->GetDofOffsets(), &A_local);

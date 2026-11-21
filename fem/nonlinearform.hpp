@@ -28,8 +28,7 @@ protected:
    AssemblyLevel assembly;
 
    /// Extension for supporting different AssemblyLevel%s
-   /** For nonlinear operators, the "matrix" assembly levels usually do not make
-       sense, so only PARTIAL and NONE (matrix-free) are supported. */
+   /** See SetAssemblyLevel() for the supported levels. */
    NonlinearFormExtension *ext; // owned
 
    /// FE space on which the form lives.
@@ -38,9 +37,6 @@ protected:
    /** @brief Indicates the NonlinearFormIntegrator%s stored in #dnfi, #bnfi,
        #fnfi, and #bfnfi are not owned by this NonlinearForm. */
    bool extern_bfs;
-
-   /// See UseAtomicElementSums().
-   bool atomic_element_sums = false;
 
    /// See UseNodeBlockGradient().
    bool node_block_gradient = false;
@@ -93,8 +89,7 @@ public:
    { }
 
    /// Set the desired assembly level. The default is AssemblyLevel::LEGACY.
-   /** For nonlinear operators, the "matrix" assembly levels usually do not make
-       sense, so only LEGACY, NONE (matrix-free) and PARTIAL are supported.
+   /** LEGACY, NONE (matrix-free), PARTIAL, ELEMENT and FULL are supported.
 
        Currently, AssemblyLevel::LEGACY uses the standard nonlinear action
        methods like AssembleElementVector of the NonlinearFormIntegrator class
@@ -115,38 +110,40 @@ public:
        tensor-product basis evaluations. In this mode, the gradient operator
        is currently not supported.
 
+       When using AssemblyLevel::ELEMENT, the action is computed as with
+       AssemblyLevel::PARTIAL, and the gradient stores one dense matrix per
+       element (NonlinearFormIntegrator::AssembleGradEA), applied without
+       forming a global matrix; see UseNodeBlockGradient() for another way to
+       apply it. With AssemblyLevel::FULL, the gradient is assembled from the
+       same element matrices into a SparseMatrix (in parallel, a
+       HypreParMatrix).
+
        This method must be called before "assembly" with Setup(). */
    void SetAssemblyLevel(AssemblyLevel assembly_level,
                          const ElementDofOrdering edf = ElementDofOrdering::LEXICOGRAPHIC);
 
-   /** @brief With AssemblyLevel::ELEMENT on a GPU, let the gradient add the
-       element products into its result with atomic additions. */
-   /** This skips the element vector of the result, so the gradient action is
-       faster, but the order in which the element contributions are added, and
-       so the rounding of the result, can change from run to run. By default
-       (@a use == false) the result is the same from run to run. The setting
-       has no effect on the host, where the result is always reproducible. */
-   void UseAtomicElementSums(bool use = true) { atomic_element_sums = use; }
+   /** @brief With AssemblyLevel::ELEMENT and a FiniteElementSpace of vdim 3,
+       sum the element matrices of the gradient into a sparse matrix of 3x3
+       node blocks, and apply that matrix in the gradient's Mult(),
+       MultTranspose() and AssembleDiagonal(). */
+   /** Block (i, j) of the matrix couples the 3 components of node (scalar dof)
+       j to those of node i; it is the sum of the corresponding 3x3 blocks of
+       the element matrices of all elements that contain both nodes. Each
+       product then reads every block once, instead of once for every element
+       that shares the pair of nodes, and needs no element vectors.
 
-   /// Whether UseAtomicElementSums() is enabled.
-   bool GetAtomicElementSums() const { return atomic_element_sums; }
-
-   /** @brief With AssemblyLevel::ELEMENT and a vector space of dimension 3,
-       apply the gradient through a node-block matrix assembled from the
-       element matrices. */
-   /** After the element matrices are assembled (once per gradient), each node
-       pair's 3x3 blocks of the element matrices are summed into one block of a
-       sparse matrix of the local L-vector (block rows and columns are nodes),
-       and the gradient's Mult and MultTranspose apply that matrix. It is the
-       same operator, but each node pair's block is read once per product
-       instead of once per element sharing the pair, and no element vectors are
-       needed. The blocks are summed in element order without atomics, so the
-       result is the same from run to run; it differs from the element-wise
-       product only by rounding. */
+       The block structure is built on the host at the first GetGradient()
+       after construction or Update(); it needs an ElementRestriction without
+       dofs of negative orientation (checked with MFEM_VERIFY). The blocks are
+       summed at every GetGradient(), on the device when one is used, each in
+       a fixed order, so the result is the same from run to run; it equals the
+       element-by-element product up to rounding. The matrix is stored in
+       addition to the element matrices. The setting has no effect with
+       AssemblyLevel::FULL. */
    void UseNodeBlockGradient(bool use = true) { node_block_gradient = use; }
 
    /// Whether UseNodeBlockGradient() is enabled.
-   bool GetNodeBlockGradient() const { return node_block_gradient; }
+   bool UsesNodeBlockGradient() const { return node_block_gradient; }
 
    FiniteElementSpace *FESpace() { return fes; }
    const FiniteElementSpace *FESpace() const { return fes; }
