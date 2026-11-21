@@ -66,7 +66,7 @@ void MassIntegrator::AssemblePA(const FiniteElementSpace &fes)
    quad1D = maps->nqpt;
    pa_data.SetSize(ne*nq, mt);
 
-   QuadratureSpace qs(mesh, *ir);
+   QuadratureSpace qs(*mesh, *ir);
    CoefficientVector coeff(Q, qs, CoefficientStorage::COMPRESSED);
    // QuadratureSpace expects ir defined in reference simplex for Bernstein
    // elements with partial assembly
@@ -113,7 +113,7 @@ void MassIntegrator::AssemblePABoundary(const FiniteElementSpace &fes)
    quad1D = maps->nqpt;
    pa_data.SetSize(ne*nq, mt);
 
-   FaceQuadratureSpace qs(mesh, *ir, FaceType::Boundary);
+   FaceQuadratureSpace qs(*mesh, *ir, FaceType::Boundary);
    CoefficientVector coeff(Q, qs, CoefficientStorage::COMPRESSED);
 
    const int NE = ne;

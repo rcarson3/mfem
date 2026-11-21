@@ -130,7 +130,7 @@ void NonlinearFormIntegrator::AssembleGradEA(const Vector &x,
 }
 
 void NonlinearFormIntegrator::AssembleEA(
-   const FiniteElementSpace &fes, Vector &emat)
+   const FiniteElementSpace &fes, Vector &emat, const bool add)
 {
    mfem_error("NonlinearFormIntegrator::AssembleEA"
               " is not overloaded!");

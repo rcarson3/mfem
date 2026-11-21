@@ -51,7 +51,7 @@ ElementTransformation *RefinedToCoarse(
 
 void Coefficient::Project(QuadratureFunction &qf)
 {
-   QuadratureSpaceBase &qspace = *qf.GetSpace();
+   QuadratureSpaceBase &qspace = *qf.GetSpaceShared();
    const int ne = qspace.GetNE();
    Vector values;
    // GetValues makes a reference, but we need it to be valid on Host
@@ -85,7 +85,7 @@ real_t PWConstCoefficient::Eval(ElementTransformation & T,
 
 void PWConstCoefficient::Project(QuadratureFunction &qf)
 {
-   auto &qs = *qf.GetSpace();
+   auto &qs = *qf.GetSpaceShared();
 
    const bool compressed =
       qs.Offsets(QSpaceOffsetStorage::COMPRESSED).Size() == 1;
@@ -96,13 +96,13 @@ void PWConstCoefficient::Project(QuadratureFunction &qf)
    {
       if (dynamic_cast<QuadratureSpace*>(&qs) != nullptr)
       {
-         return qs.GetMesh()->GetElementAttributes().Read();
+         return qs.GetMeshShared()->GetElementAttributes().Read();
       }
       else if (auto *qs_f = dynamic_cast<FaceQuadratureSpace*>(&qs))
       {
          MFEM_VERIFY(qs_f->GetFaceType() == FaceType::Boundary,
                      "Interior faces do not have attributes.");
-         return qs.GetMesh()->GetBdrFaceAttributes().Read();
+         return qs.GetMeshShared()->GetBdrFaceAttributes().Read();
       }
       else
       {
@@ -325,7 +325,7 @@ void VectorCoefficient::Eval(DenseMatrix &M, ElementTransformation &T,
 void VectorCoefficient::Project(QuadratureFunction &qf)
 {
    MFEM_VERIFY(vdim == qf.GetVDim(), "Wrong sizes.");
-   QuadratureSpaceBase &qspace = *qf.GetSpace();
+   QuadratureSpaceBase &qspace = *qf.GetSpaceShared();
    const int ne = qspace.GetNE();
    DenseMatrix values;
    Vector col;
@@ -721,7 +721,7 @@ void VectorFunctionRestrictedCoefficient::Eval(Vector &V,
 void MatrixCoefficient::Project(QuadratureFunction &qf, bool transpose)
 {
    MFEM_VERIFY(qf.GetVDim() == height*width, "Wrong sizes.");
-   QuadratureSpaceBase &qspace = *qf.GetSpace();
+   QuadratureSpaceBase &qspace = *qf.GetSpaceShared();
    const int ne = qspace.GetNE();
    DenseMatrix values, matrix;
    // GetValues makes a reference, but we need it to be valid on Host
@@ -900,7 +900,7 @@ void SymmetricMatrixCoefficient::ProjectSymmetric(QuadratureFunction &qf)
    const int vdim = qf.GetVDim();
    MFEM_VERIFY(vdim == height*(height+1)/2, "Wrong sizes.");
 
-   QuadratureSpaceBase &qspace = *qf.GetSpace();
+   QuadratureSpaceBase &qspace = *qf.GetSpaceShared();
    const int ne = qspace.GetNE();
    qf.HostWrite();
    DenseMatrix values;
@@ -1133,7 +1133,7 @@ void SumCoefficient::Project(QuadratureFunction &qf)
    else
    {
       a->Project(qf);
-      QuadratureFunction qf_b(*qf.GetSpace());
+      QuadratureFunction qf_b(*qf.GetSpaceShared());
       b->Project(qf_b);
       add(alpha, qf, beta, qf_b, qf);
    }
@@ -1157,7 +1157,7 @@ void ProductCoefficient::Project(QuadratureFunction &qf)
    else
    {
       a->Project(qf);
-      QuadratureFunction qf_b(qf.GetSpace());
+      QuadratureFunction qf_b(qf.GetSpaceShared());
       b->Project(qf_b);
       qf *= qf_b;
    }
@@ -1195,7 +1195,7 @@ void RatioCoefficient::Project(QuadratureFunction &qf)
       else
       {
          a->Project(qf);
-         QuadratureFunction qf_b(qf.GetSpace());
+         QuadratureFunction qf_b(qf.GetSpaceShared());
          b->Project(qf_b);
          qf /= qf_b;
       }
@@ -1245,8 +1245,8 @@ void InnerProductCoefficient::Project(QuadratureFunction &qf)
    // local temporary data to reduce potential heap fragmentation:
    auto dot_d = qf.Write();
 
-   QuadratureFunction qf_a(qf.GetSpace(), vdim);
-   QuadratureFunction qf_b(qf.GetSpace(), vdim);
+   QuadratureFunction qf_a(qf.GetSpaceShared(), vdim);
+   QuadratureFunction qf_b(qf.GetSpaceShared(), vdim);
 
    a->Project(qf_a);
    b->Project(qf_b);
@@ -1254,7 +1254,7 @@ void InnerProductCoefficient::Project(QuadratureFunction &qf)
    auto a_d = qf_a.Read();
    auto b_d = qf_b.Read();
 
-   mfem::forall(qf.GetSpace()->GetSize(), [=] MFEM_HOST_DEVICE (int i)
+   mfem::forall(qf.GetSpaceShared()->GetSize(), [=] MFEM_HOST_DEVICE (int i)
    {
       const real_t *ai = a_d + i*vdim;
       const real_t *bi = b_d + i*vdim;
@@ -1978,12 +1978,13 @@ void VectorQuadratureFunctionCoefficient::Eval(Vector &V,
 {
    QuadF.HostRead();
 
-   const int el_idx = QuadF.GetSpace()->GetEntityIndex(T);
+   const int el_idx = QuadF.GetSpaceShared()->GetEntityIndex(T);
    // Handle the case of "interior boundary elements" and FaceQuadratureSpace
    // with FaceType::Boundary.
    if (el_idx < 0) { V = 0.0; return; }
 
-   const int ip_idx = QuadF.GetSpace()->GetPermutedIndex(el_idx, ip.index);
+   const int ip_idx =
+      QuadF.GetSpaceShared()->GetPermutedIndex(el_idx, ip.index);
 
    if (index == 0 && vdim == QuadF.GetVDim())
    {
@@ -2019,11 +2020,12 @@ real_t QuadratureFunctionCoefficient::Eval(ElementTransformation &T,
 {
    QuadF.HostRead();
    Vector temp(1);
-   const int el_idx = QuadF.GetSpace()->GetEntityIndex(T);
+   const int el_idx = QuadF.GetSpaceShared()->GetEntityIndex(T);
    // Handle the case of "interior boundary elements" and FaceQuadratureSpace
    // with FaceType::Boundary.
    if (el_idx < 0) { return 0.0; }
-   const int ip_idx = QuadF.GetSpace()->GetPermutedIndex(el_idx, ip.index);
+   const int ip_idx =
+      QuadF.GetSpaceShared()->GetPermutedIndex(el_idx, ip.index);
    QuadF.GetValues(el_idx, ip_idx, temp);
    return temp[0];
 }
@@ -2093,7 +2095,7 @@ void CoefficientVector::Project(Coefficient &coeff)
    }
    else
    {
-      if (qf == nullptr) { qf = new QuadratureFunction(&qs); }
+      if (qf == nullptr) { qf = new QuadratureFunction(qs); }
       qf->SetVDim(1);
       coeff.Project(*qf);
       Vector::MakeRef(*qf, 0, qf->Size());
@@ -2114,7 +2116,7 @@ void CoefficientVector::Project(VectorCoefficient &coeff)
    }
    else
    {
-      if (qf == nullptr) { qf = new QuadratureFunction(&qs, vdim); }
+      if (qf == nullptr) { qf = new QuadratureFunction(qs, vdim); }
       qf->SetVDim(vdim);
       coeff.Project(*qf);
       Vector::MakeRef(*qf, 0, qf->Size());
@@ -2140,7 +2142,7 @@ void CoefficientVector::Project(MatrixCoefficient &coeff, bool transpose)
       const int width = coeff.GetWidth();
       vdim = sym ? height*(height + 1)/2 : width*height;
 
-      if (qf == nullptr) { qf = new QuadratureFunction(&qs, vdim); }
+      if (qf == nullptr) { qf = new QuadratureFunction(qs, vdim); }
       qf->SetVDim(vdim);
       if (sym) { sym_coeff->ProjectSymmetric(*qf); }
       else { coeff.Project(*qf, transpose); }
@@ -2156,10 +2158,10 @@ void CoefficientVector::ProjectTranspose(MatrixCoefficient &coeff)
 void CoefficientVector::MakeRef(const QuadratureFunction &qf_)
 {
    vdim = qf_.GetVDim();
-   const QuadratureSpaceBase *qs2 = qf_.GetSpace();
+   const QuadratureSpaceBase *qs2 = qf_.GetSpaceShared().get();
    MFEM_CONTRACT_VAR(qs2); // qs2 used only for asserts
    MFEM_VERIFY(qs2 != NULL, "Invalid QuadratureSpace.")
-   MFEM_VERIFY(qs2->GetMesh() == qs.GetMesh(), "Meshes differ.");
+   MFEM_VERIFY(qs2->GetMeshShared() == qs.GetMeshShared(), "Meshes differ.");
    MFEM_VERIFY(qs2->GetOrder() == qs.GetOrder(), "Orders differ.");
    Vector::MakeRef(const_cast<QuadratureFunction&>(qf_), 0, qf_.Size());
 }

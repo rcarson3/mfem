@@ -153,7 +153,7 @@ void DiffusionIntegrator::AssemblePA(const FiniteElementSpace &fes)
    dofs1D = maps->ndof;
    quad1D = maps->nqpt;
 
-   QuadratureSpace qs(mesh, *ir);
+   QuadratureSpace qs(*mesh, *ir);
    CoefficientVector coeff(qs, CoefficientStorage::COMPRESSED);
    // QuadratureSpace expects ir defined in reference simplex for Bernstein
    // elements with partial assembly

@@ -456,8 +456,8 @@ void VisItDataCollection::RegisterQField(const std::string& name,
                                          QuadratureFunction *qf)
 {
    int LOD = -1;
-   Mesh *mesh = qf->GetSpace()->GetMesh();
-   for (int e=0; e<qf->GetSpace()->GetNE(); e++)
+   Mesh *mesh = qf->GetSpaceShared()->GetMeshShared().get();
+   for (int e=0; e<qf->GetSpaceShared()->GetNE(); e++)
    {
       int locLOD = GlobGeometryRefiner.GetRefinementLevelFromElems(
                       mesh->GetElementBaseGeometry(e),
@@ -470,7 +470,7 @@ void VisItDataCollection::RegisterQField(const std::string& name,
    // For quadrature functions, use basis pattern:
    //   QF_{ORDER}_{VDIM}
    int qf_vdim  = qf->GetVDim();
-   int qf_order = qf->GetSpace()->GetOrder();
+   int qf_order = qf->GetSpaceShared()->GetOrder();
    std::ostringstream oss;
    oss << "QF_" << qf_order << "_" << qf_vdim;
    field_info_map[name] = VisItFieldInfo("quadrature", qf->GetVDim(), LOD,
@@ -653,7 +653,8 @@ void VisItDataCollection::LoadFields()
          else if ((it->second).association == "elements" || // old style
                   (it->second).association == "quadrature") // new style
          {
-            q_field_map.Register(it->first, new QuadratureFunction(mesh, file), own_data);
+            q_field_map.Register(it->first, new QuadratureFunction(*mesh, file),
+                                 own_data);
          }
       }
       else
@@ -668,7 +669,8 @@ void VisItDataCollection::LoadFields()
          else if ((it->second).association == "elements" || // old style
                   (it->second).association == "quadrature") // new style
          {
-            q_field_map.Register(it->first, new QuadratureFunction(mesh, file), own_data);
+            q_field_map.Register(it->first, new QuadratureFunction(*mesh, file),
+                                 own_data);
          }
 #else
          error = READ_ERROR;

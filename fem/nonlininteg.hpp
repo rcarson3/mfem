@@ -163,7 +163,13 @@ public:
    {
       MFEM_ABORT("AddMultTransposeGradPA not implemented for this integrator.");
    }
-   virtual void AssembleEA(const FiniteElementSpace &fes, Vector &emat);
+   /// Method defining element assembly.
+   /** The result of the element assembly is added to the @a emat Vector if
+       @a add is true. Otherwise, if @a add is false, we set @a emat. This is
+       the signature of BilinearFormIntegrator::AssembleEA(), which overrides
+       it. */
+   virtual void AssembleEA(const FiniteElementSpace &fes, Vector &emat,
+                           const bool add = true);
 
    /// Method for partially assembled gradient action.
    /** All arguments are E-vectors. This method can be called only after the
@@ -173,16 +179,26 @@ public:
        @param[in,out] y  The result Vector: $ y += G x $. */
    virtual void AddMultGradPA(const Vector &x, Vector &y) const;
 
-   /// Partially assembled gradient action through an element restriction.
-   /** Optional fused form of AddMultGradPA (or of AddMultTransposeGradPA when
-       @a transpose is true) for a form with this integrator only: computes
-       $ y = R^T G_e R x $, where R is @a er, @a x and @a y are L-vectors and
-       @a y is overwritten; @a ye is an E-vector the method may use as scratch.
-       Returns false, without doing anything, when the integrator does not
-       provide it; PANonlinearFormExtension then uses the E-vector path. To give
-       the same result as that path, an implementation must sum each entry of
-       @a y over its element contributions in element order, as
-       ElementRestriction::MultTranspose does. */
+   /** @brief Optional partially assembled gradient action through an element
+       restriction: $ y = R^T G_e R x $, or $ y = R^T G_e^T R x $ when
+       @a transpose is true. */
+   /** PANonlinearFormExtension calls this method, when the form has this
+       domain integrator only, instead of applying R, AddMultGradPA() (or
+       AddMultTransposeGradPA()) and R^T separately, so that an implementation
+       can fuse the restriction into its element kernel and skip the
+       E-vectors. To give the same result as that path, an implementation must
+       add the element contributions to each entry of @a y in element order,
+       as ElementRestriction::MultTranspose() does. This method can be called
+       only after the method AssembleGradPA() has been called.
+
+       @param[in]  er         The element restriction R of the FE space.
+       @param[in]  x          The input L-vector.
+       @param[out] ye         An E-vector the method may use as work space.
+       @param[out] y          The result L-vector, overwritten.
+       @param[in]  transpose  Apply $ G_e^T $ instead of $ G_e $.
+       @return false, without doing anything, if the integrator does not
+       implement this method (the default); PANonlinearFormExtension then
+       uses the separate restriction and element steps. */
    virtual bool MultGradPARestricted(const ElementRestriction &/*er*/,
                                      const Vector &/*x*/, Vector &/*ye*/,
                                      Vector &/*y*/, bool /*transpose*/) const
@@ -402,6 +418,7 @@ public:
                            ElementTransformation &Ttr,
                            const Vector &elfun) override;
 
+   using NonlinearFormIntegrator::AssembleElementVector;
    void AssembleElementVector(const FiniteElement &el,
                               ElementTransformation &Ttr,
                               const Vector &elfun, Vector &elvect) override;
@@ -470,6 +487,7 @@ public:
    static const IntegrationRule &GetRule(const FiniteElement &fe,
                                          const ElementTransformation &T);
 
+   using NonlinearFormIntegrator::AssembleElementVector;
    void AssembleElementVector(const FiniteElement &el,
                               ElementTransformation &trans,
                               const Vector &elfun,
@@ -484,6 +502,7 @@ public:
 
    void AssemblePA(const FiniteElementSpace &fes) override;
 
+   using NonlinearFormIntegrator::AssembleGradPA;
    void AssembleGradPA(const Vector &x, const FiniteElementSpace &fes) override;
 
    void AddMultPA(const Vector &x, Vector &y) const override;
@@ -568,6 +587,7 @@ public:
 
    using NonlinearFormIntegrator::AssemblePA;
    void AssemblePA(const FiniteElementSpace &fes) override;
+   using NonlinearFormIntegrator::AssembleGradPA;
    void AssembleGradPA(const Vector &x, const FiniteElementSpace &fes) override;
    void AddMultPA(const Vector &x, Vector &y) const override;
    void AddMultGradPA(const Vector &x, Vector &y) const override;
@@ -599,6 +619,7 @@ public:
 
    using NonlinearFormIntegrator::AssemblePA;
    void AssemblePA(const FiniteElementSpace &fes) override;
+   using NonlinearFormIntegrator::AssembleGradPA;
    void AssembleGradPA(const Vector &x, const FiniteElementSpace &fes) override;
    void AddMultPA(const Vector &x, Vector &y) const override;
    void AddMultGradPA(const Vector &x, Vector &y) const override;

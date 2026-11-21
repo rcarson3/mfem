@@ -2535,6 +2535,7 @@ public:
                                                ElementTransformation &T,
                                                const Vector &elfun);
 
+   using NonlinearFormIntegrator::AssembleElementVector;
    /// First defivative of GetElementEnergy() w.r.t. each local H1 DOF.
    void AssembleElementVector(const FiniteElement &el,
                               ElementTransformation &T,
@@ -2556,6 +2557,7 @@ public:
    using NonlinearFormIntegrator::AssemblePA;
    void AssemblePA(const FiniteElementSpace&) override;
 
+   using NonlinearFormIntegrator::AssembleGradPA;
    void AssembleGradPA(const Vector &, const FiniteElementSpace &) override;
 
    real_t GetLocalStateEnergyPA(const Vector&) const override;
@@ -2668,6 +2670,7 @@ public:
    real_t GetElementEnergy(const FiniteElement &el,
                            ElementTransformation &T,
                            const Vector &elfun) override;
+   using NonlinearFormIntegrator::AssembleElementVector;
    void AssembleElementVector(const FiniteElement &el,
                               ElementTransformation &T,
                               const Vector &elfun, Vector &elvect) override;
@@ -2693,6 +2696,7 @@ public:
    // PA extension
    using NonlinearFormIntegrator::AssemblePA;
    void AssemblePA(const FiniteElementSpace&) override;
+   using NonlinearFormIntegrator::AssembleGradPA;
    void AssembleGradPA(const Vector&, const FiniteElementSpace&) override;
    real_t GetLocalStateEnergyPA(const Vector&) const override;
    void AddMultPA(const Vector&, Vector&) const override;

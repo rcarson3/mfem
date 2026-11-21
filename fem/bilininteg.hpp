@@ -99,8 +99,8 @@ public:
    /// Method defining element assembly.
    /** The result of the element assembly is added to the @a emat Vector if
        @a add is true. Otherwise, if @a add is false, we set @a emat. */
-   virtual void AssembleEA(const FiniteElementSpace &fes, Vector &emat,
-                           const bool add = true);
+   void AssembleEA(const FiniteElementSpace &fes, Vector &emat,
+                   const bool add = true) override;
    /** Used with BilinearFormIntegrators that have different spaces. */
    // virtual void AssembleEA(const FiniteElementSpace &trial_fes,
    //                         const FiniteElementSpace &test_fes,
@@ -203,6 +203,7 @@ public:
                                         DenseMatrix &elmat);
 
 
+   using NonlinearFormIntegrator::AssembleElementVector;
    /// @brief Perform the local action of the BilinearFormIntegrator.
    /// Note that the default implementation in the base class is general but not
    /// efficient.
@@ -2375,6 +2376,7 @@ public:
 
    void AssemblePatchPA(const int patch, const FiniteElementSpace &fes);
 
+   using NonlinearFormIntegrator::AssembleElementVector;
    /// Perform the local action of the BilinearFormIntegrator
    void AssembleElementVector(const FiniteElement &el,
                               ElementTransformation &Tr,
@@ -3345,6 +3347,7 @@ public:
    void AssembleElementMatrix(const FiniteElement &el,
                               ElementTransformation &Trans,
                               DenseMatrix &elmat) override;
+   using NonlinearFormIntegrator::AssembleElementVector;
    void AssembleElementVector(const FiniteElement &el,
                               ElementTransformation &Tr,
                               const Vector &elfun, Vector &elvect) override;

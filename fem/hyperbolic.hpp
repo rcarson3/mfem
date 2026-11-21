@@ -355,6 +355,7 @@ public:
    /// Get the associated flux function
    const FluxFunction &GetFluxFunction() const { return fluxFunction; }
 
+   using NonlinearFormIntegrator::AssembleElementVector;
    /**
     * @brief Implements (F(u), ∇v) with abstract F computed by
     * FluxFunction::ComputeFlux()

@@ -167,7 +167,7 @@ void QuadratureFunction::SaveVTU(std::ostream &os, VTKFormat format,
 
    const int np = qspace->GetSize();
    const int ne = qspace->GetNE();
-   const int sdim = qspace->GetMesh()->SpaceDimension();
+   const int sdim = qspace->GetMeshShared()->SpaceDimension();
 
    // For quadrature functions, each point is a vertex cell, so number of cells
    // is equal to number of points
