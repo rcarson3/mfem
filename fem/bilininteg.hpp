@@ -203,7 +203,6 @@ public:
                                         DenseMatrix &elmat);
 
 
-   using NonlinearFormIntegrator::AssembleElementVector;
    /// @brief Perform the local action of the BilinearFormIntegrator.
    /// Note that the default implementation in the base class is general but not
    /// efficient.
@@ -2376,7 +2375,6 @@ public:
 
    void AssemblePatchPA(const int patch, const FiniteElementSpace &fes);
 
-   using NonlinearFormIntegrator::AssembleElementVector;
    /// Perform the local action of the BilinearFormIntegrator
    void AssembleElementVector(const FiniteElement &el,
                               ElementTransformation &Tr,
@@ -3347,7 +3345,6 @@ public:
    void AssembleElementMatrix(const FiniteElement &el,
                               ElementTransformation &Trans,
                               DenseMatrix &elmat) override;
-   using NonlinearFormIntegrator::AssembleElementVector;
    void AssembleElementVector(const FiniteElement &el,
                               ElementTransformation &Tr,
                               const Vector &elfun, Vector &elvect) override;

@@ -2535,7 +2535,6 @@ public:
                                                ElementTransformation &T,
                                                const Vector &elfun);
 
-   using NonlinearFormIntegrator::AssembleElementVector;
    /// First defivative of GetElementEnergy() w.r.t. each local H1 DOF.
    void AssembleElementVector(const FiniteElement &el,
                               ElementTransformation &T,
@@ -2670,7 +2669,6 @@ public:
    real_t GetElementEnergy(const FiniteElement &el,
                            ElementTransformation &T,
                            const Vector &elfun) override;
-   using NonlinearFormIntegrator::AssembleElementVector;
    void AssembleElementVector(const FiniteElement &el,
                               ElementTransformation &T,
                               const Vector &elfun, Vector &elvect) override;
