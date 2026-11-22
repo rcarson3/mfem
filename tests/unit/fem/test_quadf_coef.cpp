@@ -27,9 +27,9 @@ TEST_CASE("Quadrature Function Coefficients",
 
    int intOrder = 2 * order_h1 + 1;
 
-   QuadratureSpace qspace(&mesh, intOrder);
-   QuadratureFunction quadf_coeff(&qspace, 1);
-   QuadratureFunction quadf_vcoeff(&qspace, dim);
+   QuadratureSpace qspace(mesh, intOrder);
+   QuadratureFunction quadf_coeff(qspace, 1);
+   QuadratureFunction quadf_vcoeff(qspace, dim);
 
    REQUIRE(quadf_coeff.UseDevice());
 
@@ -175,10 +175,10 @@ TEST_CASE("Quadrature Function Integration", "[QuadratureFunction][GPU]")
 
    SECTION("QuadratureSpace")
    {
-      QuadratureSpace qs(&mesh, int_order);
+      QuadratureSpace qs(mesh, int_order);
 
       // Make sure invalidating the cached weights works properly
-      qs.GetWeights();
+      static_cast<void>(qs.GetWeights());
       mesh.Transform([](const Vector &xold, Vector &xnew)
       {
          xnew = xold;
@@ -187,7 +187,7 @@ TEST_CASE("Quadrature Function Integration", "[QuadratureFunction][GPU]")
 
       const IntegrationRule &ir = qs.GetIntRule(0);
 
-      QuadratureFunction qf(&qs);
+      QuadratureFunction qf(qs);
       qf.Randomize(1);
       QuadratureFunctionCoefficient qf_coeff(qf);
 
@@ -208,10 +208,10 @@ TEST_CASE("Quadrature Function Integration", "[QuadratureFunction][GPU]")
       const int ordering = Ordering::byNODES;
       FiniteElementSpace fes_vec(&mesh, &fec, vdim, ordering);
 
-      QuadratureSpace qs(&mesh, int_order);
+      QuadratureSpace qs(mesh, int_order);
       const IntegrationRule &ir = qs.GetIntRule(0);
 
-      QuadratureFunction qf(&qs, vdim);
+      QuadratureFunction qf(qs, vdim);
       qf.Randomize(1);
       VectorQuadratureFunctionCoefficient qf_coeff(qf);
 
@@ -242,10 +242,10 @@ TEST_CASE("Quadrature Function Integration", "[QuadratureFunction][GPU]")
 
    SECTION("FaceQuadratureSpace")
    {
-      FaceQuadratureSpace qs(&mesh, int_order, FaceType::Boundary);
+      FaceQuadratureSpace qs(mesh, int_order, FaceType::Boundary);
       const IntegrationRule &ir = qs.GetIntRule(0);
 
-      QuadratureFunction qf(&qs);
+      QuadratureFunction qf(qs);
       qf.Randomize(1);
       QuadratureFunctionCoefficient qf_coeff(qf);
 
@@ -278,10 +278,10 @@ TEST_CASE("Face Quadrature Function Coefficients", "[Coefficient]")
    FunctionCoefficient f_coeff(lin_interp::f3);
    VectorFunctionCoefficient vf_coeff(dim, lin_interp::F3);
 
-   FaceQuadratureSpace qspace(&mesh, int_order, ftype);
+   FaceQuadratureSpace qspace(mesh, int_order, ftype);
 
-   QuadratureFunction qf(&qspace);
-   QuadratureFunction vqf(&qspace, dim);
+   QuadratureFunction qf(qspace);
+   QuadratureFunction vqf(qspace, dim);
 
    f_coeff.Project(qf);
    vf_coeff.Project(vqf);
@@ -327,7 +327,7 @@ TEST_CASE("QuadratureFunction::ProjectGridFunction",
 
    auto compare_qf_to_coeff = [](QuadratureFunction &qf, Coefficient &coeff)
    {
-      auto &qs = *qf.GetSpace();
+      auto &qs = *qf.GetSpaceShared();
       for (int i = 0; i < qs.GetNE(); ++i)
       {
          const IntegrationRule &ir = qs.GetIntRule(i);
@@ -345,7 +345,7 @@ TEST_CASE("QuadratureFunction::ProjectGridFunction",
 
    SECTION("QuadratureSpace")
    {
-      QuadratureSpace qs(&mesh, order + 1);
+      QuadratureSpace qs(mesh, order + 1);
       QuadratureFunction qf(qs);
       coeff.Project(qf);
       compare_qf_to_coeff(qf, coeff);
@@ -390,7 +390,7 @@ TEST_CASE("QuadratureFunction::ProjectGridFunction Integral",
 
    auto compare_qf_to_coeff = [](QuadratureFunction &qf, Coefficient &coeff)
    {
-      auto &qs = *qf.GetSpace();
+      auto &qs = *qf.GetSpaceShared();
       for (int i = 0; i < qs.GetNE(); ++i)
       {
          const IntegrationRule &ir = qs.GetIntRule(i);
@@ -409,7 +409,7 @@ TEST_CASE("QuadratureFunction::ProjectGridFunction Integral",
 
    SECTION("QuadratureSpace")
    {
-      QuadratureSpace qs(&mesh, order + 1);
+      QuadratureSpace qs(mesh, order + 1);
       QuadratureFunction qf(qs);
       coeff.Project(qf);
       compare_qf_to_coeff(qf, coeff);

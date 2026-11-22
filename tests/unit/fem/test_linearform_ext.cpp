@@ -96,9 +96,9 @@ struct LinearFormExtTest
       fn_coeff(f), dim_fn_coeff(dim, fvec_dim),
       vdim_cst_coeff((vdim_vec.Randomize(SEED), vdim_vec)),
       vdim_dim_cst_coeff((vdim_dim_vec.Randomize(SEED), vdim_dim_vec)),
-      qspace(&mesh, q),
-      q_function(&qspace, 1),
-      q_vdim_function(&qspace, vdim),
+      qspace(mesh, q),
+      q_function(qspace, 1),
+      q_vdim_function(qspace, vdim),
       qfc((q_function.Randomize(SEED), q_function)),
       qfvc((q_vdim_function.Randomize(SEED), q_vdim_function)),
       lf_dev(&vfes), lf_std(&vfes), lfi_dev(nullptr), lfi_std(nullptr)

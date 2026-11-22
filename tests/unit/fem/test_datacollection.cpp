@@ -48,9 +48,9 @@ TEST_CASE("Save and load from collections", "[DataCollection]")
 
       int intOrder = 3;
 
-      QuadratureSpace *qspace = new QuadratureSpace(&mesh, intOrder);
-      QuadratureFunction *qs = new QuadratureFunction(qspace, 1);
-      QuadratureFunction *qv = new QuadratureFunction(qspace, 2);
+      QuadratureSpace *qspace = new QuadratureSpace(mesh, intOrder);
+      QuadratureFunction *qs = new QuadratureFunction(*qspace, 1);
+      QuadratureFunction *qv = new QuadratureFunction(*qspace, 2);
 
       int Nq = qs->Size();
       for (int i = 0; i < Nq; ++i)

@@ -466,7 +466,7 @@ TEST_CASE("QuadratureInterpolator", "[QuadratureInterpolator][GPU]")
       Mesh mesh = Mesh::LoadFromFile(mesh_fname);
       H1_FECollection fec(order);
       FiniteElementSpace fes(&mesh, &fec);
-      QuadratureSpace qs(&mesh, 2*order);
+      QuadratureSpace qs(mesh, 2*order);
 
       GridFunction gf(&fes);
       gf.Randomize(1);
@@ -490,7 +490,7 @@ TEST_CASE("QuadratureInterpolator", "[QuadratureInterpolator][GPU]")
       // GridFunction::GetValue():
       {
          INFO("evaluation: VALUES");
-         QuadratureFunction qf1(&qs), qf2(&qs);
+         QuadratureFunction qf1(qs), qf2(qs);
 
          const int ne = qs.GetNE();
          Vector values;
@@ -521,7 +521,7 @@ TEST_CASE("QuadratureInterpolator", "[QuadratureInterpolator][GPU]")
       {
          INFO("evaluation: PHYSICAL_DERIVATIVES");
          const int sdim = mesh.SpaceDimension();
-         QuadratureFunction qf1(&qs, sdim), qf2(&qs, sdim);
+         QuadratureFunction qf1(qs, sdim), qf2(qs, sdim);
 
          const int ne = qs.GetNE();
          DenseMatrix values;
@@ -564,7 +564,7 @@ TEST_CASE("QuadratureInterpolator", "[QuadratureInterpolator][GPU]")
       const int dim = mesh.Dimension();
       RT_FECollection fec(order, dim);
       FiniteElementSpace fes(&mesh, &fec);
-      QuadratureSpace qs(&mesh, 2*(order+1) + (dim-1));
+      QuadratureSpace qs(mesh, 2*(order+1) + (dim-1));
 
       GridFunction gf(&fes);
       gf.Randomize(55370091);
@@ -584,9 +584,9 @@ TEST_CASE("QuadratureInterpolator", "[QuadratureInterpolator][GPU]")
       // QuadratureFunctions use byVDIM ordering:
       qi->SetOutputLayout(QVectorLayout::byVDIM);
 
-      QuadratureFunction qf_base_rv(&qs, dim), qf_qi_rv(&qs, dim); // ref vals
-      QuadratureFunction qf_base_pv(&qs, dim), qf_qi_pv(&qs, dim); // phys vals
-      QuadratureFunction qf_base_pm(&qs,   1), qf_qi_pm(&qs,   1); // phys magn
+      QuadratureFunction qf_base_rv(qs, dim), qf_qi_rv(qs, dim); // ref vals
+      QuadratureFunction qf_base_pv(qs, dim), qf_qi_pv(qs, dim); // phys vals
+      QuadratureFunction qf_base_pm(qs,   1), qf_qi_pm(qs,   1); // phys magn
 
       const int ne = qs.GetNE();
       Array<int> vdofs;
@@ -685,7 +685,7 @@ TEST_CASE("QuadratureInterpolator", "[QuadratureInterpolator][GPU]")
       GridFunction *nodes = mesh.GetNodes();
 
       // Quadrature space
-      QuadratureSpace qs(&mesh, 2*order);
+      QuadratureSpace qs(mesh, 2*order);
       const QuadratureInterpolator *qi = fes->GetQuadratureInterpolator(qs);
       qi->SetOutputLayout(QVectorLayout::byVDIM);
 

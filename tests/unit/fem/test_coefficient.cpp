@@ -381,10 +381,10 @@ TEST_CASE("Symmetric Matrix Coefficient", "[Coefficient]")
    Mesh m = Mesh::MakeCartesian1D(1);
 
    // Define qspace on mesh w/ 1 integration point
-   QuadratureSpace qspace(&m, 1);
+   QuadratureSpace qspace(m, 1);
 
    // Define qf
-   QuadratureFunction qf(&qspace, qfdim);
+   QuadratureFunction qf(qspace, qfdim);
 
    symCoeff.ProjectSymmetric(qf);
 
@@ -396,7 +396,7 @@ TEST_CASE("Piecewise Constant Coefficient", "[Coefficient]")
 {
    Mesh mesh("../../data/beam-quad.mesh");
 
-   QuadratureSpace qs(&mesh, 2);
+   QuadratureSpace qs(mesh, 2);
    FaceQuadratureSpace qs_f(mesh, 2, FaceType::Boundary);
    QuadratureFunction qf(qs);
    QuadratureFunction qf_f(qs_f);
@@ -437,7 +437,7 @@ TEST_CASE("Project Sum/Product/Ratio Coefficients", "[Coefficient][GPU]")
    Mesh mesh = Mesh::MakeCartesian2D(2, 2, Element::QUADRILATERAL);
 
    // Use low-order quadrature space so qf has a few points
-   QuadratureSpace qs(&mesh, 2);
+   QuadratureSpace qs(mesh, 2);
 
    QuadratureFunction qf1(qs);
    qf1.Randomize();
