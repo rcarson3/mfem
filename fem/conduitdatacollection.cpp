@@ -784,18 +784,17 @@ ConduitDataCollection::BlueprintFieldToQuadratureFunction(Mesh *mesh,
    MFEM_VERIFY(qf_vdim == vdim, "vector dimension mismatch: vdim = " << vdim
                << ", qf_vdim = " << qf_vdim);
 
-   mfem::QuadratureSpace *quad_space = new mfem::QuadratureSpace(mesh, qf_order);
+   // The quadrature function shares ownership of its space
+   auto quad_space = std::make_shared<mfem::QuadratureSpace>(mesh, qf_order);
    mfem::QuadratureFunction *res = new mfem::QuadratureFunction();
 
    if (zero_copy)
    {
       res->SetSpace(quad_space, const_cast<real_t*>(vals_ptr), vdim);
-      res->SetOwnsSpace(true);
    }
    else
    {
       res->SetSpace(quad_space, vdim);
-      res->SetOwnsSpace(true);
       // copy case, this constructor will alloc the space for the quad data
       // create an mfem vector that wraps the conduit data
       Vector vals_vec(const_cast<real_t*>(vals_ptr),res->Size());
@@ -838,7 +837,8 @@ ConduitDataCollection::MeshToBlueprintMesh(Mesh *mesh,
    n_mesh_coords["type"] =  "explicit";
 
 
-   real_t *coords_ptr = mesh->GetVertex(0);
+   // No vertex 0 on a rank without elements; nothing is read through the pointer then
+   real_t *coords_ptr = (num_vertices > 0) ? mesh->GetVertex(0) : nullptr;
 
    n_mesh_coords["values/x"].set_external(coords_ptr,
                                           num_vertices,
@@ -869,7 +869,10 @@ ConduitDataCollection::MeshToBlueprintMesh(Mesh *mesh,
    n_topo["type"]  = "unstructured";
    n_topo["coordset"] = coordset_name;
 
-   Element::Type ele_type = mesh->GetElementType(0);
+   // The typical geometry is also known on a rank without elements (in parallel the mesh
+   // generator flags are global), which then writes an empty domain
+   const Geometry::Type geom = mesh->GetTypicalElementGeometry();
+   Element::Type ele_type = Element::TypeFromGeometry(geom);
 
    std::string ele_shape = ElementTypeToShapeName(ele_type);
 
@@ -888,7 +891,6 @@ ConduitDataCollection::MeshToBlueprintMesh(Mesh *mesh,
    // copy out. Some other cases (sidre) may actually have contig
    // allocation but I am  not sure how to detect this case from mfem
    int num_ele = mesh->GetNE();
-   int geom = mesh->GetTypicalElementGeometry();
    int idxs_per_ele = Geometry::NumVerts[geom];
    int num_conn_idxs =  num_ele * idxs_per_ele;
 
