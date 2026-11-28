@@ -5447,6 +5447,10 @@ void Mesh::MakeRefined_(Mesh &orig_mesh, const Array<int> &ref_factors,
    FinalizeTopology(false);
    sequence = orig_mesh.GetSequence() + 1;
    last_operation = Mesh::REFINE;
+   // The refined elements have the geometries of the original ones. Copy the original
+   // 'meshgen' (global for a ParMesh): on a rank without elements, FinalizeTopology()
+   // leaves it 0, and SetCurvature() below then cannot find a typical geometry.
+   meshgen = orig_mesh.meshgen;
 
    // Set up the nodes of the new mesh (if the original mesh has nodes). The new
    // mesh is always straight-sided (i.e. degree 1 finite element space), but

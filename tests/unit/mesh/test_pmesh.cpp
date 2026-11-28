@@ -223,6 +223,32 @@ TEST_CASE("ParMeshMakeSimplicial", "[Parallel], [ParMesh]")
    REQUIRE(x.Normlinf() == MFEM_Approx(0.0));
 }
 
+TEST_CASE("ParMeshMakeRefinedEmptyRank", "[Parallel], [ParMesh]")
+{
+   // ParMesh::MakeRefined on a curved mesh where one rank owns no elements (all
+   // elements on the other ranks). The refined mesh is curved through
+   // SetCurvature, which needs the element geometry also on the empty rank.
+   int num_procs, my_rank;
+   MPI_Comm_size(MPI_COMM_WORLD, &num_procs);
+   MPI_Comm_rank(MPI_COMM_WORLD, &my_rank);
+   if (num_procs < 2) { return; }
+
+   Mesh mesh = Mesh::MakeCartesian3D(2, 2, 2, Element::TETRAHEDRON);
+   mesh.SetCurvature(2);
+   Array<int> partitioning(mesh.GetNE());
+   for (int e = 0; e < mesh.GetNE(); e++)
+   {
+      partitioning[e] = 1 + e % (num_procs - 1); // rank 0 gets nothing
+   }
+   ParMesh pmesh(MPI_COMM_WORLD, mesh, partitioning.GetData());
+   REQUIRE((my_rank != 0 || pmesh.GetNE() == 0));
+
+   ParMesh refined = ParMesh::MakeRefined(pmesh, 2, BasisType::GaussLobatto);
+   REQUIRE((my_rank != 0 || refined.GetNE() == 0));
+   const long long ne = refined.GetGlobalNE();
+   REQUIRE(ne == 8 * mesh.GetNE());
+}
+
 #endif // MFEM_USE_MPI
 
 } // namespace mfem
