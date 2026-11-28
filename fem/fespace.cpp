@@ -807,17 +807,20 @@ void FiniteElementSpace::MarkerToList(const Array<int> &marker,
                                       Array<int> &list)
 {
    int num_marked = 0;
-   marker.HostRead(); // make sure we can read the array on host
+   const int *m = marker.HostRead(); // make sure we can read the array on host
    for (int i = 0; i < marker.Size(); i++)
    {
-      if (marker[i]) { num_marked++; }
+      if (m[i]) { num_marked++; }
    }
-   list.SetSize(0);
-   list.HostWrite();
-   list.Reserve(num_marked);
+   // Write through HostWrite() after the resize: list may have been used on the
+   // device, and a reallocation keeps its device memory type, so appending
+   // through the host pointer of the new memory is not valid
+   list.SetSize(num_marked);
+   int *l = list.HostWrite();
+   int k = 0;
    for (int i = 0; i < marker.Size(); i++)
    {
-      if (marker[i]) { list.Append(i); }
+      if (m[i]) { l[k++] = i; }
    }
 }
 

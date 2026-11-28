@@ -151,6 +151,71 @@ TEST_CASE("HypreBoomerAMG", "[Parallel][HypreBoomerAMG]")
    }
 }
 
+TEST_CASE("HypreBoomerAMG systems options before the operator",
+          "[Parallel][HypreBoomerAMG]")
+{
+   // SetSystemsOptions(dim, byNODES) may come before SetOperator(), and every
+   // new operator resets the hypre object: hypre must still get the byNODES
+   // DOF-to-function map, so AMG works as well as when the options follow the
+   // operator.
+   const int dim = 3;
+   Mesh serial = Mesh::MakeCartesian3D(5, 5, 5, Element::HEXAHEDRON);
+   ParMesh mesh(MPI_COMM_WORLD, serial);
+   H1_FECollection fec(1, dim);
+   ParFiniteElementSpace fes(&mesh, &fec, dim, Ordering::byNODES);
+   Array<int> ess_bdr(mesh.bdr_attributes.Max()), ess_tdofs;
+   ess_bdr = 0;
+   ess_bdr[0] = 1;
+   fes.GetEssentialTrueDofs(ess_bdr, ess_tdofs);
+   ConstantCoefficient lambda(1.0), mu(1.0);
+   ParBilinearForm a(&fes);
+   a.AddDomainIntegrator(new ElasticityIntegrator(lambda, mu));
+   a.Assemble();
+   a.Finalize();
+   std::unique_ptr<HypreParMatrix> A(a.ParallelAssemble());
+   delete A->EliminateRowsCols(ess_tdofs);
+   HypreParMatrix A2(*A);
+
+   auto cg_iterations = [&](HypreBoomerAMG &amg)
+   {
+      CGSolver cg(MPI_COMM_WORLD);
+      cg.SetRelTol(1e-8);
+      cg.SetMaxIter(500);
+      cg.SetPreconditioner(amg);
+      cg.SetOperator(A2);
+      Vector b(A2.Height()), x(A2.Height());
+      b.Randomize(1);
+      x = 0.0;
+      cg.Mult(b, x);
+      REQUIRE(cg.GetConverged());
+      return cg.GetNumIterations();
+   };
+
+   HypreBoomerAMG before;
+   before.SetPrintLevel(0);
+   before.SetSystemsOptions(dim, true);
+   before.SetOperator(*A); // first operator
+   before.SetOperator(A2); // resets the hypre object
+   HypreBoomerAMG after(A2);
+   after.SetPrintLevel(0);
+   after.SetSystemsOptions(dim, true);
+   REQUIRE(cg_iterations(before) == cg_iterations(after));
+}
+
+TEST_CASE("MarkerToList into an array used on the device", "[MarkerToList]")
+{
+   Array<int> marker({0, 1, 1, 0, 1});
+   Array<int> list(2, Device::GetDeviceMemoryType());
+   list = 7;
+   list.Read(); // the device copy is the valid one now
+   FiniteElementSpace::MarkerToList(marker, list);
+   const int *l = list.HostRead();
+   REQUIRE(list.Size() == 3);
+   REQUIRE(l[0] == 1);
+   REQUIRE(l[1] == 2);
+   REQUIRE(l[2] == 4);
+}
+
 TEST_CASE("HypreAMS", "[Parallel][HypreAMS]")
 {
    int world_size, rank;

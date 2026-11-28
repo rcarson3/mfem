@@ -1835,6 +1835,15 @@ private:
    /// Finite element space for elasticity problems, see SetElasticityOptions()
    ParFiniteElementSpace *fespace;
 
+   /// Number of functions and ordering given to SetSystemsOptions() (0: not called). With
+   /// Ordering::byNODES the map from each DOF to its function depends on the operator's size and
+   /// is lost when SetOperator() resets the hypre object, so SetOperator() builds it again.
+   int systems_dim = 0;
+   bool systems_order_bynodes = false;
+
+   /// Give hypre the byNODES DOF-to-function map for the current height
+   void SetSystemsDofFunc();
+
    /// Recompute the rigid-body modes vectors (in the rbms array)
    void RecomputeRBMs();
 
@@ -1853,7 +1862,9 @@ public:
 
    void SetOperator(const Operator &op) override;
 
-   /** More robust options for systems, such as elasticity. */
+   /** More robust options for systems, such as elasticity. May be called before
+       SetOperator(): the DOF-to-function map of @a order_bynodes is (re)built for every operator
+       set afterwards. */
    void SetSystemsOptions(int dim, bool order_bynodes=false);
 
    /** A special elasticity version of BoomerAMG that takes advantage of
