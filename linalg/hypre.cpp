@@ -5396,56 +5396,65 @@ void HypreBoomerAMG::SetOperator(const Operator &op)
    B = X = NULL;
    auxB.Delete(); auxB.Reset();
    auxX.Delete(); auxX.Reset();
+
+   // The byNODES map depends on the size, and ResetAMGPrecond() does not keep it
+   if (systems_dim > 0 && systems_order_bynodes) { SetSystemsDofFunc(); }
 }
 
 void HypreBoomerAMG::SetSystemsOptions(int dim, bool order_bynodes)
 {
+   systems_dim = dim;
+   systems_order_bynodes = order_bynodes;
    HYPRE_BoomerAMGSetNumFunctions(amg_precond, dim);
 
    // The default "system" ordering in hypre is Ordering::byVDIM. When we are
    // using Ordering::byNODES, we have to specify the ordering explicitly with
-   // HYPRE_BoomerAMGSetDofFunc as in the following code.
-   if (order_bynodes)
-   {
-      // Generate DofFunc mapping on the host
-      HYPRE_Int *h_mapping = mfem_hypre_CTAlloc_host(HYPRE_Int, height);
-      int h_nnodes = height / dim; // nodes owned in linear algebra (not fem)
-      MFEM_VERIFY(height % dim == 0, "Ordering does not work as claimed!");
-      int k = 0;
-      for (int i = 0; i < dim; ++i)
-      {
-         for (int j = 0; j < h_nnodes; ++j)
-         {
-            h_mapping[k++] = i;
-         }
-      }
-
-      // After the addition of hypre_IntArray, mapping is assumed
-      // to be a device pointer. Previously, it was assumed to be
-      // a host pointer.
-      HYPRE_Int *mapping = nullptr;
-#if defined(hypre_IntArrayData) && defined(HYPRE_USING_GPU)
-      if (HypreUsingGPU())
-      {
-         mapping = mfem_hypre_CTAlloc(HYPRE_Int, height);
-         hypre_TMemcpy(mapping, h_mapping, HYPRE_Int, height,
-                       HYPRE_MEMORY_DEVICE, HYPRE_MEMORY_HOST);
-         mfem_hypre_TFree_host(h_mapping);
-      }
-      else
-#endif
-      {
-         mapping = h_mapping;
-      }
-
-      // hypre actually deletes the mapping pointer in HYPRE_BoomerAMGDestroy,
-      // so we don't need to track it
-      HYPRE_BoomerAMGSetDofFunc(amg_precond, mapping);
-   }
+   // HYPRE_BoomerAMGSetDofFunc. Before the first SetOperator() the size is not
+   // known yet: SetOperator() sets the map then.
+   if (order_bynodes && height > 0) { SetSystemsDofFunc(); }
 
    // More robust options with respect to convergence
    HYPRE_BoomerAMGSetAggNumLevels(amg_precond, 0);
    HYPRE_BoomerAMGSetStrongThreshold(amg_precond, 0.5);
+}
+
+void HypreBoomerAMG::SetSystemsDofFunc()
+{
+   const int dim = systems_dim;
+   // Generate DofFunc mapping on the host
+   HYPRE_Int *h_mapping = mfem_hypre_CTAlloc_host(HYPRE_Int, height);
+   int h_nnodes = height / dim; // nodes owned in linear algebra (not fem)
+   MFEM_VERIFY(height % dim == 0, "Ordering does not work as claimed!");
+   int k = 0;
+   for (int i = 0; i < dim; ++i)
+   {
+      for (int j = 0; j < h_nnodes; ++j)
+      {
+         h_mapping[k++] = i;
+      }
+   }
+
+   // After the addition of hypre_IntArray, mapping is assumed
+   // to be a device pointer. Previously, it was assumed to be
+   // a host pointer.
+   HYPRE_Int *mapping = nullptr;
+#if defined(hypre_IntArrayData) && defined(HYPRE_USING_GPU)
+   if (HypreUsingGPU())
+   {
+      mapping = mfem_hypre_CTAlloc(HYPRE_Int, height);
+      hypre_TMemcpy(mapping, h_mapping, HYPRE_Int, height,
+                    HYPRE_MEMORY_DEVICE, HYPRE_MEMORY_HOST);
+      mfem_hypre_TFree_host(h_mapping);
+   }
+   else
+#endif
+   {
+      mapping = h_mapping;
+   }
+
+   // hypre actually deletes the mapping pointer in HYPRE_BoomerAMGDestroy,
+   // so we don't need to track it
+   HYPRE_BoomerAMGSetDofFunc(amg_precond, mapping);
 }
 
 // Rotational rigid-body mode functions, used in SetElasticityOptions()
