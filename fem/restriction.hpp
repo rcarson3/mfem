@@ -50,6 +50,10 @@ protected:
    Array<int> offsets;
    Array<int> indices;
    Array<int> gather_map;
+   /// For every E-vector dof e*dof + i: where the entries that element e adds
+   /// to each row of dof i start, from the start of that row. Set up by the
+   /// first FillJAndData().
+   mutable Array<int> row_entry_offsets;
 
 public:
    ElementRestriction(const FiniteElementSpace&, ElementDofOrdering);
@@ -96,8 +100,24 @@ public:
        pattern given by this ElementRestriction, and the values of ea_data.
        ea_data holds one (vdim nd) x (vdim nd) matrix per element, indexed by
        the element's vector dofs in E-vector order (dof k, component c at
-       k + c nd), trial index fastest. */
+       k + c nd), trial index fastest.
+
+       The I array of @a mat holds the row offsets of FillI() and is not
+       changed. Every entry has a fixed place in its row, so the matrix is the
+       same, bit for bit, from run to run and on every device: element e adds
+       its entries to the rows of its local dof i in one block, after the
+       blocks of the elements listed before it for that dof (Indices()), with
+       the dofs j of e in increasing order. */
    void FillJAndData(const Vector &ea_data, SparseMatrix &mat) const;
+   /// @private Not part of the public interface (device kernel limitation).
+   ///
+   /// Number of entries that element e adds to each row of its local dof i,
+   /// for every E-vector dof e*dof + i (see FillJAndData()).
+   void RowEntryCounts(Array<int> &counts) const;
+   /// @private Not part of the public interface (device kernel limitation).
+   ///
+   /// Computes row_entry_offsets from RowEntryCounts().
+   void SetupRowEntryOffsets() const;
    /// @private Not part of the public interface (device kernel limitation).
    ///
    /// Performs either MultTranspose or AddMultTranspose depending on the

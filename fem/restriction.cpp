@@ -352,32 +352,19 @@ static MFEM_HOST_DEVICE int GetMinElt(const int *my_elts, const int nbElts,
    return min_el;
 }
 
-/** Returns the index where a non-zero entry should be added and increment the
-    number of non-zeros for the row i_L. */
-static MFEM_HOST_DEVICE int GetAndIncrementNnzIndex(const int i_L, int* I)
+void ElementRestriction::RowEntryCounts(Array<int> &counts) const
 {
-   int ind = AtomicAdd(I[i_L],1);
-   return ind;
-}
-
-int ElementRestriction::FillI(SparseMatrix &mat) const
-{
-   const int all_dofs = ndofs;
    const int vd = vdim;
-   const bool t = byvdim;
    const int elt_dofs = dof;
-   auto I = mat.ReadWriteI();
    auto d_offsets = offsets.Read();
    auto d_indices = indices.Read();
    auto d_gather_map = gather_map.Read();
 
    Array<int> ij_elts(indices.Size() * 2);
    auto d_ij_elts = Reshape(ij_elts.Write(), indices.Size(), 2);
+   counts.SetSize(ne*elt_dofs);
+   auto d_counts = counts.Write();
 
-   mfem::forall(vd*all_dofs+1, [=] MFEM_HOST_DEVICE (int i_L)
-   {
-      I[i_L] = 0;
-   });
    // One iteration per element dof. For a vector space, the row of component
    // ci of dof i couples with all vd components of every dof j it shares an
    // element with, so the scalar coupling below counts vd entries per row.
@@ -426,10 +413,60 @@ int ElementRestriction::FillI(SparseMatrix &mat) const
             }
          }
       }
+      d_counts[l_dof] = nnz_row;
+   });
+}
+
+void ElementRestriction::SetupRowEntryOffsets() const
+{
+   Array<int> counts;
+   RowEntryCounts(counts);
+   const int elt_dofs = dof;
+   auto d_counts = counts.Read();
+   auto d_offsets = offsets.Read();
+   auto d_indices = indices.Read();
+   auto d_gather_map = gather_map.Read();
+   row_entry_offsets.SetSize(ne*elt_dofs);
+   auto d_row_entry_offsets = row_entry_offsets.Write();
+   // The block of element e in the rows of its dof i starts after the blocks
+   // of the elements listed before e for that dof.
+   mfem::forall(ne*elt_dofs, [=] MFEM_HOST_DEVICE (int l_dof)
+   {
+      const int i_L = d_gather_map[l_dof];
+      int start = 0;
+      for (int k = d_offsets[i_L]; k < d_offsets[i_L+1]; k++)
+      {
+         const int i_E = d_indices[k];
+         if (i_E == l_dof) { break; }
+         start += d_counts[i_E];
+      }
+      d_row_entry_offsets[l_dof] = start;
+   });
+}
+
+int ElementRestriction::FillI(SparseMatrix &mat) const
+{
+   const int all_dofs = ndofs;
+   const int vd = vdim;
+   const bool t = byvdim;
+   const int elt_dofs = dof;
+   Array<int> counts;
+   RowEntryCounts(counts);
+   auto d_counts = counts.Read();
+   auto I = mat.ReadWriteI();
+   auto d_gather_map = gather_map.Read();
+
+   mfem::forall(vd*all_dofs+1, [=] MFEM_HOST_DEVICE (int i_L)
+   {
+      I[i_L] = 0;
+   });
+   mfem::forall(ne*elt_dofs, [=] MFEM_HOST_DEVICE (int l_dof)
+   {
+      const int i_L = d_gather_map[l_dof];
       for (int ci = 0; ci < vd; ci++)
       {
          const int i_V = t ? i_L*vd + ci : i_L + ci*all_dofs;
-         AtomicAdd(I[i_V], nnz_row);
+         AtomicAdd(I[i_V], d_counts[l_dof]);
       }
    });
    // We need to sum the entries of I, we do it on CPU as it is very sequential.
@@ -455,7 +492,9 @@ void ElementRestriction::FillJAndData(const Vector &ea_data,
    const bool t = byvdim;
    const int elt_dofs = dof;
    const int elt_vdofs = vd*dof;
-   auto I = mat.ReadWriteI();
+   if (row_entry_offsets.Size() != ne*elt_dofs) { SetupRowEntryOffsets(); }
+   auto d_row_entry_offsets = row_entry_offsets.Read();
+   auto I = mat.ReadI();
    auto J = mat.WriteJ();
    auto Data = mat.WriteData();
    auto d_offsets = offsets.Read();
@@ -479,6 +518,8 @@ void ElementRestriction::FillJAndData(const Vector &ea_data,
       const int i_next_offset = d_offsets[i_L+1];
       const int i_nbElts = i_next_offset - i_offset;
 
+      // Place of the next entry in the rows of dof i, from their start
+      int row_entry = d_row_entry_offsets[l_dof];
       int *i_elts = &d_ij_B_el(i_offset, 0);
       int *i_B = &d_ij_B_el(i_offset, 1);
       for (int e_i = 0; e_i < i_nbElts; ++e_i)
@@ -502,11 +543,12 @@ void ElementRestriction::FillJAndData(const Vector &ea_data,
                for (int cj = 0; cj < vd; cj++)
                {
                   const int j_V = t ? j_L*vd + cj : j_L + cj*all_dofs;
-                  const int nnz = GetAndIncrementNnzIndex(i_V, I);
+                  const int nnz = I[i_V] + row_entry + cj;
                   J[nnz] = j_V;
                   Data[nnz] = mat_ea(j + cj*elt_dofs, i + ci*elt_dofs, e);
                }
             }
+            row_entry += vd;
          }
          else // assembly required
          {
@@ -544,24 +586,16 @@ void ElementRestriction::FillJAndData(const Vector &ea_data,
                            }
                         }
                      }
-                     const int nnz = GetAndIncrementNnzIndex(i_V, I);
+                     const int nnz = I[i_V] + row_entry + cj;
                      J[nnz] = j_V;
                      Data[nnz] = val;
                   }
                }
+               row_entry += vd;
             }
          }
       }
    });
-   // We need to shift again the entries of I, we do it on CPU as it is very
-   // sequential.
-   auto h_I = mat.HostReadWriteI();
-   const int size = vd*all_dofs;
-   for (int i = 0; i < size; i++)
-   {
-      h_I[size-i] = h_I[size-(i+1)];
-   }
-   h_I[0] = 0;
 }
 
 L2ElementRestriction::L2ElementRestriction(const FiniteElementSpace &fes)

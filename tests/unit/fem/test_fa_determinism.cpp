@@ -12,6 +12,9 @@
 #include "mfem.hpp"
 #include "unit_tests.hpp"
 
+#include <map>
+#include <vector>
+
 using namespace mfem;
 
 TEST_CASE("FA Determinism", "[PartialAssembly][GPU]")
@@ -60,4 +63,95 @@ TEST_CASE("FA Determinism", "[PartialAssembly][GPU]")
          REQUIRE(b.Normlinf() == 0.0);
       }
    }
+}
+
+// The matrix of ElementRestriction::FillSparseMatrix() against a host reference
+// built element by element: the rows of dof i get the dofs j of each element in
+// turn (increasing element, then increasing j), each coupling once, from the
+// first element that holds both; its value sums the element matrices of all
+// those elements in increasing order.
+static void TestFixedEntryOrder(int order, int vdim, Ordering::Type ordering)
+{
+   Mesh mesh = Mesh::MakeCartesian3D(3, 2, 2, Element::HEXAHEDRON);
+   H1_FECollection fec(order, 3);
+   FiniteElementSpace fes(&mesh, &fec, vdim, ordering);
+   const ElementRestriction &R = static_cast<const ElementRestriction &>(
+                                    *fes.GetElementRestriction(ElementDofOrdering::NATIVE));
+
+   const int ne = fes.GetNE();
+   const int nd = fes.GetTypicalFE()->GetDof();
+   const int nvd = vdim * nd;
+   Vector ea(nvd * nvd * ne);
+   ea.UseDevice(true);
+   ea.Randomize(3);
+
+   SparseMatrix A(fes.GetVSize(), fes.GetVSize(), 0);
+   R.FillSparseMatrix(ea, A);
+
+   // Host reference
+   const int *gather = R.GatherMap().HostRead();
+   const real_t *ea_h = ea.HostRead();
+   auto vdof = [&](int dof, int c)
+   {
+      return ordering == Ordering::byVDIM ? dof * vdim + c : dof + c * fes.GetNDofs();
+   };
+   std::vector<std::vector<int>> cols(fes.GetVSize());
+   std::vector<std::map<int, real_t>> vals(fes.GetVSize());
+   for (int e = 0; e < ne; e++)
+   {
+      for (int i = 0; i < nd; i++)
+      {
+         for (int j = 0; j < nd; j++)
+         {
+            for (int ci = 0; ci < vdim; ci++)
+            {
+               const int row = vdof(gather[e * nd + i], ci);
+               for (int cj = 0; cj < vdim; cj++)
+               {
+                  const int col = vdof(gather[e * nd + j], cj);
+                  if (vals[row].count(col) == 0)
+                  {
+                     cols[row].push_back(col);
+                     vals[row][col] = 0.0;
+                  }
+                  vals[row][col] += ea_h[(j + cj * nd) + nvd * (i + ci * nd)
+                                         + nvd * nvd * e];
+               }
+            }
+         }
+      }
+   }
+
+   auto check = [&](const SparseMatrix &M, real_t scale)
+   {
+      const int *I = M.HostReadI();
+      const int *J = M.HostReadJ();
+      const real_t *D = M.HostReadData();
+      int wrong = 0;
+      for (int r = 0; r < M.Height(); r++)
+      {
+         REQUIRE(I[r + 1] - I[r] == (int) cols[r].size());
+         for (int k = I[r]; k < I[r + 1]; k++)
+         {
+            const int col = cols[r][k - I[r]];
+            wrong += (J[k] != col) || (D[k] != scale * vals[r][col]);
+         }
+      }
+      REQUIRE(wrong == 0);
+   };
+   check(A, 1.0);
+
+   // Refilling the same matrix (as each new FULL assembly does) gives the same
+   // order again
+   ea *= 2.0;
+   R.FillJAndData(ea, A);
+   check(A, 2.0);
+}
+
+TEST_CASE("FA Fixed Entry Order", "[AssemblyLevel][GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const int vdim = GENERATE(1, 3);
+   const auto ordering = GENERATE(Ordering::byNODES, Ordering::byVDIM);
+   TestFixedEntryOrder(order, vdim, ordering);
 }
