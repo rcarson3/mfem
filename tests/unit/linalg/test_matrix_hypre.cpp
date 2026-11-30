@@ -12,6 +12,8 @@
 #include "mfem.hpp"
 #include "unit_tests.hpp"
 
+#include <memory>
+
 namespace mfem
 {
 
@@ -240,6 +242,150 @@ TEST_CASE("HypreParMatrixAbsMult",  "[Parallel], [HypreParMatrixAbsMult]")
       delete l2_coll;
       delete pmesh;
    }
+}
+
+// A square parallel matrix with an entry on every diagonal (H1 diffusion plus
+// mass on a small 3D mesh); the caller deletes it.
+static HypreParMatrix *DiffusionMassMatrix(ParFiniteElementSpace &fes)
+{
+   ParBilinearForm a(&fes);
+   a.AddDomainIntegrator(new DiffusionIntegrator);
+   a.AddDomainIntegrator(new MassIntegrator);
+   a.Assemble();
+   a.Finalize();
+   return a.ParallelAssemble();
+}
+
+// True when both blocks of A are where hypre runs its kernels
+static bool InHypreMemory(const HypreParMatrix &A)
+{
+#if MFEM_HYPRE_VERSION >= 21800
+   const hypre_ParCSRMatrix *h = A;
+   return hypre_ParCSRMatrixDiag(h)->memory_location == GetHypreMemoryLocation()
+          && hypre_ParCSRMatrixOffd(h)->memory_location ==
+          GetHypreMemoryLocation();
+#else
+   return true;
+#endif
+}
+
+TEST_CASE("HypreParMatrix after a host access", "[Parallel], [GPU]")
+{
+   Mesh smesh = Mesh::MakeCartesian3D(4, 4, 4, Element::HEXAHEDRON);
+   ParMesh mesh(MPI_COMM_WORLD, smesh);
+   smesh.Clear();
+   H1_FECollection fec(2, 3);
+   ParFiniteElementSpace fes(&mesh, &fec);
+   std::unique_ptr<HypreParMatrix> A(DiffusionMassMatrix(fes));
+
+   Vector x(A->Width()), y_ref(A->Height()), y(A->Height());
+   x.UseDevice(true);
+   y_ref.UseDevice(true);
+   y.UseDevice(true);
+   x.Randomize(1);
+   A->Mult(x, y_ref);
+
+   SECTION("Mult and MultTranspose move the matrix back")
+   {
+      // A host access leaves the matrix on the host, where a GPU hypre would
+      // run the product with device vectors.
+      A->HostRead();
+      A->Mult(x, y);
+      REQUIRE(InHypreMemory(*A));
+      y -= y_ref;
+      REQUIRE(y.Normlinf() == MFEM_Approx(0.0, 1e-12 * y_ref.Normlinf()));
+
+      A->HostRead();
+      A->MultTranspose(x, y);
+      REQUIRE(InHypreMemory(*A));
+      y -= y_ref; // A is symmetric
+      REQUIRE(y.Normlinf() == MFEM_Approx(0.0, 1e-12 * y_ref.Normlinf()));
+   }
+
+   SECTION("Products move their inputs back")
+   {
+      A->HostRead();
+      std::unique_ptr<HypreParMatrix> AA(ParMult(A.get(), A.get()));
+      REQUIRE(InHypreMemory(*A));
+      A->HostRead();
+      std::unique_ptr<HypreParMatrix> AtAA(RAP(A.get(), A.get()));
+      REQUIRE(InHypreMemory(*A));
+      A->HostRead();
+      std::unique_ptr<HypreParMatrix> A2(Add(1.0, *A, 1.0, *A));
+      REQUIRE(InHypreMemory(*A));
+      A2->Mult(x, y);
+      y.Add(-2.0, y_ref);
+      REQUIRE(y.Normlinf() == MFEM_Approx(0.0, 1e-12 * y_ref.Normlinf()));
+   }
+
+   SECTION("FNorm runs where the matrix is")
+   {
+      // Reference: the sum of the squares of all entries, read on the host
+      real_t sum = 0.0;
+      {
+         A->HostRead();
+         const hypre_ParCSRMatrix *h = *A;
+         for (const hypre_CSRMatrix *csr :
+      {hypre_ParCSRMatrixDiag(h), hypre_ParCSRMatrixOffd(h)})
+         {
+            for (int k = 0; k < csr->num_nonzeros; k++)
+            {
+               sum += csr->data[k] * csr->data[k];
+            }
+         }
+         A->HypreRead();
+      }
+      MPI_Allreduce(MPI_IN_PLACE, &sum, 1, MPITypeMap<real_t>::mpi_type,
+                    MPI_SUM, MPI_COMM_WORLD);
+      const real_t norm = A->FNorm();
+      REQUIRE(norm == MFEM_Approx(std::sqrt(sum), 1e-12 * std::sqrt(sum)));
+      REQUIRE(InHypreMemory(*A));
+   }
+
+   SECTION("GetDiag finds a diagonal entry that is not first")
+   {
+      Vector d_ref;
+      A->GetDiag(d_ref);
+      // Swap the first and the last entry of every row of the diag block
+      A->HostReadWrite();
+      hypre_CSRMatrix *diag = hypre_ParCSRMatrixDiag((hypre_ParCSRMatrix *)*A);
+      int moved = 0;
+      for (int r = 0; r < diag->num_rows; r++)
+      {
+         const int first = diag->i[r], last = diag->i[r+1] - 1;
+         if (last <= first) { continue; }
+         std::swap(diag->j[first], diag->j[last]);
+         std::swap(diag->data[first], diag->data[last]);
+         moved++;
+      }
+      REQUIRE(moved == diag->num_rows);
+      Vector d;
+      A->GetDiag(d);
+      REQUIRE(InHypreMemory(*A));
+      d -= d_ref;
+      REQUIRE(d.Normlinf() == 0.0);
+   }
+}
+
+TEST_CASE("ParMult keeps the diagonal entry first", "[Parallel], [GPU]")
+{
+   Mesh smesh = Mesh::MakeCartesian3D(4, 4, 4, Element::HEXAHEDRON);
+   ParMesh mesh(MPI_COMM_WORLD, smesh);
+   smesh.Clear();
+   H1_FECollection fec(1, 3);
+   ParFiniteElementSpace fes(&mesh, &fec);
+   std::unique_ptr<HypreParMatrix> A(DiffusionMassMatrix(fes));
+   std::unique_ptr<HypreParMatrix> AA(ParMult(A.get(), A.get()));
+
+   AA->HostRead();
+   const hypre_CSRMatrix *diag = hypre_ParCSRMatrixDiag((hypre_ParCSRMatrix *)*AA);
+   int not_first = 0;
+   for (int r = 0; r < diag->num_rows; r++)
+   {
+      not_first += (diag->j[diag->i[r]] != r);
+   }
+   AA->HypreRead();
+   REQUIRE(not_first == 0);
 }
 
 #endif // MFEM_USE_MPI

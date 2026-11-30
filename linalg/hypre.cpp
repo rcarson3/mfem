@@ -683,6 +683,23 @@ void HypreParMatrix::Write(MemoryClass mc, bool set_diag, bool set_offd)
 #endif
 }
 
+// Moves the matrix to hypre's memory space when a host access (HostRead(),
+// HostReadWrite(), ...) has left it elsewhere: hypre runs its kernels where the
+// matrix is, whatever memory the vectors or the other matrices live in.
+static void HypreReadIfMoved(const HypreParMatrix &mat)
+{
+#if MFEM_HYPRE_VERSION >= 21800
+   const hypre_ParCSRMatrix *A = mat;
+   const auto ml = GetHypreMemoryLocation();
+   if (A == nullptr || (hypre_ParCSRMatrixDiag(A)->memory_location == ml &&
+                        hypre_ParCSRMatrixOffd(A)->memory_location == ml))
+   {
+      return;
+   }
+#endif
+   mat.HypreRead();
+}
+
 HypreParMatrix::HypreParMatrix()
 {
    Init();
@@ -1616,21 +1633,21 @@ void HypreParMatrix::GetDiag(Vector &diag) const
    // that may not play well with the memory types used by 'diag'.
    MemoryClass hypre_mc = GetHypreForallMemoryClass();
    real_t *diag_hd = diag.GetMemory().Write(hypre_mc, size);
-#if MFEM_HYPRE_VERSION >= 21800
-   MFEM_VERIFY(A->diag->memory_location == GetHypreMemoryLocation(),
-               "unexpected HypreParMatrix memory location!");
-#endif
+   HypreReadIfMoved(*this);
    const HYPRE_Int *A_diag_i = A->diag->i;
-   const real_t *A_diag_d = A->diag->data;
-#ifdef MFEM_DEBUG
    const HYPRE_Int *A_diag_j = A->diag->j;
-#endif
+   const real_t *A_diag_d = A->diag->data;
+   // The diagonal entry is usually first in its row (hypre_CSRMatrixReorder()),
+   // but not after every hypre operation: search the row, as
+   // SparseMatrix::GetDiag() does. A row without one gives 0.
    mfem::hypre_forall(size, [=] MFEM_HOST_DEVICE (int i)
    {
-      diag_hd[i] = A_diag_d[A_diag_i[i]];
-      MFEM_ASSERT_KERNEL(
-         A_diag_j[A_diag_i[i]] == i,
-         "The first entry in each row must be the diagonal one!");
+      real_t d = 0.0;
+      for (HYPRE_Int k = A_diag_i[i]; k < A_diag_i[i+1]; k++)
+      {
+         if (A_diag_j[k] == i) { d = A_diag_d[k]; break; }
+      }
+      diag_hd[i] = d;
    });
 }
 
@@ -1742,6 +1759,7 @@ void HypreParMatrix::GetBlocks(Array2D<HypreParMatrix*> &blocks,
 
 HypreParMatrix * HypreParMatrix::Transpose() const
 {
+   HypreReadIfMoved(*this);
    hypre_ParCSRMatrix * At;
    hypre_ParCSRMatrixTranspose(A, &At, 1);
    hypre_ParCSRMatrixSetNumNonzeros(At);
@@ -1874,6 +1892,7 @@ void HypreParMatrix::ResetTranspose() const
 HYPRE_Int HypreParMatrix::Mult(HypreParVector &x, HypreParVector &y,
                                real_t a, real_t b) const
 {
+   HypreReadIfMoved(*this);
    x.HypreRead();
    (b == 0.0) ? y.HypreWrite() : y.HypreReadWrite();
    return hypre_ParCSRMatrixMatvec(a, A, x, b, y);
@@ -1885,6 +1904,8 @@ void HypreParMatrix::Mult(real_t a, const Vector &x, real_t b, Vector &y) const
                << ", expected size = " << Width());
    MFEM_ASSERT(y.Size() == Height(), "invalid y.Size() = " << y.Size()
                << ", expected size = " << Height());
+
+   HypreReadIfMoved(*this);
 
    if (X == NULL)
    {
@@ -1943,6 +1964,8 @@ void HypreParMatrix::MultTranspose(real_t a, const Vector &x,
                << ", expected size = " << Height());
    MFEM_ASSERT(y.Size() == Width(), "invalid y.Size() = " << y.Size()
                << ", expected size = " << Width());
+
+   HypreReadIfMoved(*this);
 
    // Note: x has the dimensions of Y (height), and
    //       y has the dimensions of X (width)
@@ -2010,6 +2033,7 @@ HYPRE_Int HypreParMatrix::Mult(HYPRE_ParVector x, HYPRE_ParVector y,
 HYPRE_Int HypreParMatrix::MultTranspose(HypreParVector & x, HypreParVector & y,
                                         real_t a, real_t b) const
 {
+   HypreReadIfMoved(*this);
    EnsureMultTranspose();
    x.HypreRead();
    (b == 0.0) ? y.HypreWrite() : y.HypreReadWrite();
@@ -2832,6 +2856,29 @@ real_t HypreParMatrix::FNorm() const
    if (A != NULL)
 #if MFEM_HYPRE_VERSION >= 21900
    {
+#ifdef HYPRE_USING_GPU
+      if (HypreUsingGPU())
+      {
+         // hypre_ParCSRMatrixNormFro() reads the entries on the host only:
+         // sum their squares where hypre keeps them instead.
+         HypreReadIfMoved(*this);
+         real_t normsqr_fro = 0.0;
+         for (const MemoryIJData *mem : {&mem_diag, &mem_offd})
+         {
+            const hypre_CSRMatrix *csr = (mem == &mem_diag) ? A->diag : A->offd;
+            const int nnz = internal::to_int(csr->num_nonzeros);
+            if (nnz == 0) { continue; }
+            Vector entries;
+            entries.NewMemoryAndSize(mem->data, nnz, false);
+            entries.UseDevice(true);
+            normsqr_fro += entries * entries;
+         }
+         MPI_Allreduce(MPI_IN_PLACE, &normsqr_fro, 1,
+                       MPITypeMap<real_t>::mpi_type, MPI_SUM,
+                       hypre_ParCSRMatrixComm(A));
+         return sqrt(normsqr_fro);
+      }
+#endif
       const int ierr = hypre_ParCSRMatrixNormFro(A, &norm_fro);
       MFEM_VERIFY(ierr == 0, "");
    }
@@ -3029,6 +3076,8 @@ HypreParMatrix * ParAdd(const HypreParMatrix *A, const HypreParMatrix *B)
 HypreParMatrix *Add(real_t alpha, const HypreParMatrix &A,
                     real_t beta,  const HypreParMatrix &B)
 {
+   HypreReadIfMoved(A);
+   HypreReadIfMoved(B);
    hypre_ParCSRMatrix *C;
 #if MFEM_HYPRE_VERSION <= 22000
    hypre_ParcsrAdd(alpha, A, beta, B, &C);
@@ -3042,6 +3091,8 @@ HypreParMatrix *Add(real_t alpha, const HypreParMatrix &A,
 
 HypreParMatrix * ParAdd(const HypreParMatrix *A, const HypreParMatrix *B)
 {
+   HypreReadIfMoved(*A);
+   HypreReadIfMoved(*B);
    hypre_ParCSRMatrix *C;
 #if MFEM_HYPRE_VERSION <= 22000
    hypre_ParcsrAdd(1.0, *A, 1.0, *B, &C);
@@ -3058,11 +3109,23 @@ HypreParMatrix * ParAdd(const HypreParMatrix *A, const HypreParMatrix *B)
 HypreParMatrix * ParMult(const HypreParMatrix *A, const HypreParMatrix *B,
                          bool own_matrix)
 {
+   HypreReadIfMoved(*A);
+   HypreReadIfMoved(*B);
    hypre_ParCSRMatrix * ab;
 #ifdef HYPRE_USING_GPU
    if (HypreUsingGPU())
    {
       ab = hypre_ParCSRMatMat(*A, *B);
+      // hypre_ParMatmul() keeps the diagonal entry first in every row of a
+      // square product (as RAP() and Transpose() do); the device product does
+      // not. Same test as hypre_ParMatmul().
+      hypre_CSRMatrix *ab_diag = hypre_ParCSRMatrixDiag(ab);
+      if (hypre_CSRMatrixNumRows(ab_diag) == hypre_CSRMatrixNumCols(ab_diag) &&
+          hypre_ParCSRMatrixGlobalNumRows(ab) ==
+          hypre_ParCSRMatrixGlobalNumCols(ab))
+      {
+         hypre_CSRMatrixReorder(ab_diag);
+      }
    }
    else
 #endif
@@ -3083,6 +3146,8 @@ HypreParMatrix * ParMult(const HypreParMatrix *A, const HypreParMatrix *B,
 
 HypreParMatrix * RAP(const HypreParMatrix *A, const HypreParMatrix *P)
 {
+   HypreReadIfMoved(*A);
+   HypreReadIfMoved(*P);
    hypre_ParCSRMatrix * rap;
 
 #ifdef HYPRE_USING_GPU
@@ -3133,6 +3198,9 @@ HypreParMatrix * RAP(const HypreParMatrix *A, const HypreParMatrix *P)
 HypreParMatrix * RAP(const HypreParMatrix * Rt, const HypreParMatrix *A,
                      const HypreParMatrix *P)
 {
+   HypreReadIfMoved(*Rt);
+   HypreReadIfMoved(*A);
+   HypreReadIfMoved(*P);
    hypre_ParCSRMatrix * rap;
 
 #ifdef HYPRE_USING_GPU
@@ -4171,6 +4239,7 @@ void HypreSolver::Setup(const HypreParVector &b, HypreParVector &x) const
 
    MFEM_VERIFY(A != NULL, "HypreParMatrix A is missing");
 
+   HypreReadIfMoved(*A);
    HYPRE_Int err_flag = SetupFcn()(*this, *A, b, x);
    if (error_mode == WARN_HYPRE_ERRORS)
    {
@@ -4212,6 +4281,7 @@ void HypreSolver::Mult(const HypreParVector &b, HypreParVector &x) const
 
    Setup(b, x);
 
+   HypreReadIfMoved(*A);
    err_flag = SolveFcn()(*this, *A, b, x);
    if (error_mode == WARN_HYPRE_ERRORS)
    {
