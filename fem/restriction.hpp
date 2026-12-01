@@ -52,8 +52,10 @@ protected:
    Array<int> gather_map;
    /// For every E-vector dof e*dof + i: where the entries that element e adds
    /// to each row of dof i start, from the start of that row. Set up by the
-   /// first FillJAndData().
+   /// first FillJAndData() with a fixed entry order.
    mutable Array<int> row_entry_offsets;
+   /// See SetFixedEntryOrder().
+   static bool fixed_entry_order;
 
 public:
    ElementRestriction(const FiniteElementSpace&, ElementDofOrdering);
@@ -102,13 +104,27 @@ public:
        the element's vector dofs in E-vector order (dof k, component c at
        k + c nd), trial index fastest.
 
-       The I array of @a mat holds the row offsets of FillI() and is not
-       changed. Every entry has a fixed place in its row, so the matrix is the
-       same, bit for bit, from run to run and on every device: element e adds
-       its entries to the rows of its local dof i in one block, after the
-       blocks of the elements listed before it for that dof (Indices()), with
-       the dofs j of e in increasing order. */
+       The I array of @a mat holds the row offsets of FillI(). By default each
+       entry takes the next free place in its row (an atomic counter), so on a
+       GPU the order of the entries in a row, and with it the last bits of
+       every later sum over a row, changes from run to run. With
+       SetFixedEntryOrder(true) every entry has a fixed place instead, and the
+       matrix is the same, bit for bit, from run to run and on every device. */
    void FillJAndData(const Vector &ea_data, SparseMatrix &mat) const;
+   /** @brief Selects the order of the entries in each row of the matrices
+       that FillJAndData() fills, for all ElementRestriction objects.
+
+       false (default): the order in which the device threads arrive, which
+       changes from run to run on a GPU (on the host it is the fixed order).
+       true: element e adds its entries to the rows of its local dof i in one
+       block, after the blocks of the elements listed before it for that dof
+       (Indices()), with the dofs j of e in increasing order. This is the
+       order of a host fill, so a full assembly on a GPU is reproducible bit
+       for bit (from run to run, and across a restart), at the cost of a
+       slower fill on a GPU. */
+   static void SetFixedEntryOrder(bool fixed) { fixed_entry_order = fixed; }
+   /// Whether FillJAndData() gives every entry a fixed place in its row.
+   static bool FixedEntryOrder() { return fixed_entry_order; }
    /// @private Not part of the public interface (device kernel limitation).
    ///
    /// Number of entries that element e adds to each row of its local dof i,
@@ -118,6 +134,11 @@ public:
    ///
    /// Computes row_entry_offsets from RowEntryCounts().
    void SetupRowEntryOffsets() const;
+   /// @private Not part of the public interface (device kernel limitation).
+   ///
+   /// FillJAndData() with a fixed entry order (FIXED) or the atomic one.
+   template <bool FIXED>
+   void TFillJAndData(const Vector &ea_data, SparseMatrix &mat) const;
    /// @private Not part of the public interface (device kernel limitation).
    ///
    /// Performs either MultTranspose or AddMultTranspose depending on the
