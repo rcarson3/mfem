@@ -487,14 +487,36 @@ int ElementRestriction::FillI(SparseMatrix &mat) const
 void ElementRestriction::FillJAndData(const Vector &ea_data,
                                       SparseMatrix &mat) const
 {
+   // mfem::forall runs sequentially on the host unless a device or OpenMP
+   // backend is enabled
+   if (Device::Allows(Backend::DEVICE_MASK | Backend::OMP_MASK))
+   {
+      TFillJAndData<false>(ea_data, mat);
+   }
+   else
+   {
+      TFillJAndData<true>(ea_data, mat);
+   }
+}
+
+template <bool COUNTER>
+void ElementRestriction::TFillJAndData(const Vector &ea_data,
+                                       SparseMatrix &mat) const
+{
    const int all_dofs = ndofs;
    const int vd = vdim;
    const bool t = byvdim;
    const int elt_dofs = dof;
    const int elt_vdofs = vd*dof;
-   if (row_entry_offsets.Size() != ne*elt_dofs) { SetupRowEntryOffsets(); }
-   auto d_row_entry_offsets = row_entry_offsets.Read();
-   auto I = mat.ReadI();
+   if (!COUNTER && row_entry_offsets.Size() != ne*elt_dofs)
+   {
+      SetupRowEntryOffsets();
+   }
+   // Parallel fill: the place of the entries of every element in each row
+   // (fixed). Sequential host fill: the next free place of each row is
+   // counted in I, which is shifted back after the fill.
+   auto d_row_entry_offsets = COUNTER ? nullptr : row_entry_offsets.Read();
+   auto I = COUNTER ? mat.HostReadWriteI() : const_cast<int*>(mat.ReadI());
    auto J = mat.WriteJ();
    auto Data = mat.WriteData();
    auto d_offsets = offsets.Read();
@@ -518,8 +540,9 @@ void ElementRestriction::FillJAndData(const Vector &ea_data,
       const int i_next_offset = d_offsets[i_L+1];
       const int i_nbElts = i_next_offset - i_offset;
 
-      // Place of the next entry in the rows of dof i, from their start
-      int row_entry = d_row_entry_offsets[l_dof];
+      // Parallel fill: place of the next entry in the rows of dof i, from
+      // their start
+      int row_entry = COUNTER ? 0 : d_row_entry_offsets[l_dof];
       int *i_elts = &d_ij_B_el(i_offset, 0);
       int *i_B = &d_ij_B_el(i_offset, 1);
       for (int e_i = 0; e_i < i_nbElts; ++e_i)
@@ -543,7 +566,7 @@ void ElementRestriction::FillJAndData(const Vector &ea_data,
                for (int cj = 0; cj < vd; cj++)
                {
                   const int j_V = t ? j_L*vd + cj : j_L + cj*all_dofs;
-                  const int nnz = I[i_V] + row_entry + cj;
+                  const int nnz = COUNTER ? I[i_V]++ : I[i_V] + row_entry + cj;
                   J[nnz] = j_V;
                   Data[nnz] = mat_ea(j + cj*elt_dofs, i + ci*elt_dofs, e);
                }
@@ -586,7 +609,8 @@ void ElementRestriction::FillJAndData(const Vector &ea_data,
                            }
                         }
                      }
-                     const int nnz = I[i_V] + row_entry + cj;
+                     const int nnz = COUNTER ? I[i_V]++
+                                     : I[i_V] + row_entry + cj;
                      J[nnz] = j_V;
                      Data[nnz] = val;
                   }
@@ -596,6 +620,13 @@ void ElementRestriction::FillJAndData(const Vector &ea_data,
          }
       }
    });
+   if (COUNTER)
+   {
+      // Shift the counted ends of the rows back to their starts
+      const int size = vd*all_dofs;
+      for (int i = size; i > 0; i--) { I[i] = I[i-1]; }
+      I[0] = 0;
+   }
 }
 
 L2ElementRestriction::L2ElementRestriction(const FiniteElementSpace &fes)

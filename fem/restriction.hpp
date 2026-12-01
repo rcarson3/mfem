@@ -52,7 +52,8 @@ protected:
    Array<int> gather_map;
    /// For every E-vector dof e*dof + i: where the entries that element e adds
    /// to each row of dof i start, from the start of that row. Set up by the
-   /// first FillJAndData().
+   /// first FillJAndData() that runs in parallel (on a device or with
+   /// OpenMP).
    mutable Array<int> row_entry_offsets;
 
 public:
@@ -107,7 +108,11 @@ public:
        same, bit for bit, from run to run and on every device: element e adds
        its entries to the rows of its local dof i in one block, after the
        blocks of the elements listed before it for that dof (Indices()), with
-       the dofs j of e in increasing order. */
+       the dofs j of e in increasing order.
+
+       When the fill runs sequentially on the host, the elements reach each
+       row in that order, and a counter per row places the entries without
+       the offsets computed (once) for a parallel fill. */
    void FillJAndData(const Vector &ea_data, SparseMatrix &mat) const;
    /// @private Not part of the public interface (device kernel limitation).
    ///
@@ -118,6 +123,12 @@ public:
    ///
    /// Computes row_entry_offsets from RowEntryCounts().
    void SetupRowEntryOffsets() const;
+   /// @private Not part of the public interface (device kernel limitation).
+   ///
+   /// FillJAndData() with a counter per row (COUNTER, sequential host fill)
+   /// or with row_entry_offsets (parallel fill); both give the same matrix.
+   template <bool COUNTER>
+   void TFillJAndData(const Vector &ea_data, SparseMatrix &mat) const;
    /// @private Not part of the public interface (device kernel limitation).
    ///
    /// Performs either MultTranspose or AddMultTranspose depending on the
