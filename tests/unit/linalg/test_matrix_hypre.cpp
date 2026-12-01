@@ -388,6 +388,162 @@ TEST_CASE("ParMult keeps the diagonal entry first", "[Parallel], [GPU]")
    REQUIRE(not_first == 0);
 }
 
+// Count the entries in which the blocks and the off-diagonal column maps of A
+// and B differ (structure and values compared exactly), read on the host.
+static int CountDifferences(HypreParMatrix &A, HypreParMatrix &B)
+{
+   A.HostRead();
+   B.HostRead();
+   const hypre_ParCSRMatrix *a = A, *b = B;
+   int diffs = 0;
+   for (int blk = 0; blk < 2; blk++)
+   {
+      const hypre_CSRMatrix *ca = blk ? hypre_ParCSRMatrixOffd(a)
+                                  : hypre_ParCSRMatrixDiag(a);
+      const hypre_CSRMatrix *cb = blk ? hypre_ParCSRMatrixOffd(b)
+                                  : hypre_ParCSRMatrixDiag(b);
+      if (ca->num_rows != cb->num_rows || ca->num_cols != cb->num_cols ||
+          ca->num_nonzeros != cb->num_nonzeros)
+      {
+         diffs++;
+         continue;
+      }
+      for (int r = 0; r <= ca->num_rows; r++) { diffs += (ca->i[r] != cb->i[r]); }
+      for (int k = 0; k < ca->num_nonzeros; k++)
+      {
+         diffs += (ca->j[k] != cb->j[k]) || (ca->data[k] != cb->data[k]);
+      }
+   }
+   const int ncols_offd = hypre_CSRMatrixNumCols(hypre_ParCSRMatrixOffd(a));
+   if (ncols_offd == hypre_CSRMatrixNumCols(hypre_ParCSRMatrixOffd(b)))
+   {
+      for (int c = 0; c < ncols_offd; c++)
+      {
+         diffs += (hypre_ParCSRMatrixColMapOffd(a)[c] !=
+                   hypre_ParCSRMatrixColMapOffd(b)[c]);
+      }
+   }
+   A.HypreRead();
+   B.HypreRead();
+   MPI_Allreduce(MPI_IN_PLACE, &diffs, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+   return diffs;
+}
+
+// The host elimination of hypre_parcsr.cpp: the reference for the eliminations
+// of HypreParMatrix, which run on the device when hypre does.
+static HypreParMatrix *HostEliminateAAe(HypreParMatrix &A,
+                                        const Array<int> &list,
+                                        int ignore_rows)
+{
+   Array<HYPRE_Int> sorted(list.Size());
+   for (int i = 0; i < list.Size(); i++) { sorted[i] = list[i]; }
+   sorted.Sort();
+   hypre_ParCSRMatrix *Ae;
+   A.HostReadWrite();
+   internal::hypre_ParCSRMatrixEliminateAAe(A, &Ae, sorted.Size(),
+                                            sorted.GetData(), ignore_rows);
+   A.HypreRead();
+   return new HypreParMatrix(Ae, true);
+}
+
+TEST_CASE("HypreParMatrix eliminations match the host", "[Parallel], [GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const int vdim = GENERATE(1, 3);
+   CAPTURE(order, vdim);
+
+   Mesh smesh = Mesh::MakeCartesian3D(4, 3, 3, Element::HEXAHEDRON);
+   ParMesh mesh(MPI_COMM_WORLD, smesh);
+   smesh.Clear();
+   H1_FECollection fec(order, 3);
+   ParFiniteElementSpace fes(&mesh, &fec, vdim, Ordering::byVDIM);
+
+   // Diffusion, mass and convection: different values in A(i,j) and A(j,i)
+   real_t velocity_data[3] = {1.0, -0.5, 0.25};
+   Vector velocity(velocity_data, 3);
+   VectorConstantCoefficient vel(velocity);
+   ConstantCoefficient lambda(1.0), mu(2.0);
+   ParBilinearForm a(&fes);
+   if (vdim == 1)
+   {
+      a.AddDomainIntegrator(new DiffusionIntegrator);
+      a.AddDomainIntegrator(new MassIntegrator);
+      a.AddDomainIntegrator(new ConvectionIntegrator(vel));
+   }
+   else
+   {
+      a.AddDomainIntegrator(new VectorDiffusionIntegrator(vdim));
+      a.AddDomainIntegrator(new VectorMassIntegrator);
+      a.AddDomainIntegrator(new ElasticityIntegrator(lambda, mu));
+   }
+   a.Assemble();
+   a.Finalize();
+   std::unique_ptr<HypreParMatrix> A0(a.ParallelAssemble());
+
+   // Two of the six faces, listed backwards (not sorted)
+   Array<int> ess_bdr(mesh.bdr_attributes.Max());
+   ess_bdr = 0;
+   ess_bdr[0] = 1;
+   ess_bdr[4] = 1;
+   Array<int> sorted_list, list;
+   fes.GetEssentialTrueDofs(ess_bdr, sorted_list);
+   list.SetSize(sorted_list.Size());
+   for (int i = 0; i < list.Size(); i++)
+   {
+      list[i] = sorted_list[list.Size() - 1 - i];
+   }
+
+   Vector x(A0->Width()), y0(A0->Height()), y(A0->Height()), ye(A0->Height());
+   x.UseDevice(true);
+   y0.UseDevice(true);
+   y.UseDevice(true);
+   ye.UseDevice(true);
+   x.Randomize(1);
+   A0->Mult(x, y0);
+
+   SECTION("EliminateRowsCols")
+   {
+      HypreParMatrix A(*A0), A_ref(*A0);
+      std::unique_ptr<HypreParMatrix> Ae(A.EliminateRowsCols(list));
+      std::unique_ptr<HypreParMatrix> Ae_ref(HostEliminateAAe(A_ref, list, 0));
+      REQUIRE(CountDifferences(A, A_ref) == 0);
+      REQUIRE(CountDifferences(*Ae, *Ae_ref) == 0);
+      // A + Ae is the matrix before the elimination
+      A.Mult(x, y);
+      Ae->Mult(x, ye);
+      y += ye;
+      y -= y0;
+      REQUIRE(y.Normlinf() == MFEM_Approx(0.0, 1e-12 * y0.Normlinf()));
+   }
+
+   SECTION("EliminateCols")
+   {
+      HypreParMatrix A(*A0), A_ref(*A0);
+      std::unique_ptr<HypreParMatrix> Ae(A.EliminateCols(list));
+      std::unique_ptr<HypreParMatrix> Ae_ref(HostEliminateAAe(A_ref, list, 1));
+      REQUIRE(CountDifferences(A, A_ref) == 0);
+      REQUIRE(CountDifferences(*Ae, *Ae_ref) == 0);
+      A.Mult(x, y);
+      Ae->Mult(x, ye);
+      y += ye;
+      y -= y0;
+      REQUIRE(y.Normlinf() == MFEM_Approx(0.0, 1e-12 * y0.Normlinf()));
+   }
+
+   SECTION("EliminateRows")
+   {
+      HypreParMatrix A(*A0), A_ref(*A0);
+      A.EliminateRows(list);
+      Array<HYPRE_Int> sorted(sorted_list.Size());
+      for (int i = 0; i < sorted.Size(); i++) { sorted[i] = sorted_list[i]; }
+      A_ref.HostReadWrite();
+      internal::hypre_ParCSRMatrixEliminateRows(A_ref, sorted.Size(),
+                                                sorted.GetData());
+      A_ref.HypreRead();
+      REQUIRE(CountDifferences(A, A_ref) == 0);
+   }
+}
+
 #endif // MFEM_USE_MPI
 
 } // namespace mfem
