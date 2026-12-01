@@ -69,14 +69,9 @@ TEST_CASE("FA Determinism", "[PartialAssembly][GPU]")
 // built element by element: the rows of dof i get the dofs j of each element in
 // turn (increasing element, then increasing j), each coupling once, from the
 // first element that holds both; its value sums the element matrices of all
-// those elements in increasing order. With the fixed entry order the matrix
-// must equal the reference entry by entry; with the default (atomic) order
-// every row must hold the same entries in some order.
-static void TestFixedEntryOrder(int order, int vdim, Ordering::Type ordering,
-                                bool fixed)
+// those elements in increasing order.
+static void TestFixedEntryOrder(int order, int vdim, Ordering::Type ordering)
 {
-   const bool fixed_before = ElementRestriction::FixedEntryOrder();
-   ElementRestriction::SetFixedEntryOrder(fixed);
    Mesh mesh = Mesh::MakeCartesian3D(3, 2, 2, Element::HEXAHEDRON);
    H1_FECollection fec(order, 3);
    FiniteElementSpace fes(&mesh, &fec, vdim, ordering);
@@ -136,22 +131,10 @@ static void TestFixedEntryOrder(int order, int vdim, Ordering::Type ordering,
       for (int r = 0; r < M.Height(); r++)
       {
          REQUIRE(I[r + 1] - I[r] == (int) cols[r].size());
-         std::map<int, real_t> row;
          for (int k = I[r]; k < I[r + 1]; k++)
          {
-            if (fixed)
-            {
-               const int col = cols[r][k - I[r]];
-               wrong += (J[k] != col) || (D[k] != scale * vals[r][col]);
-            }
-            row[J[k]] = D[k];
-         }
-         // Same entries, in any order
-         wrong += row.size() != cols[r].size();
-         for (const auto &entry : row)
-         {
-            wrong += (vals[r].count(entry.first) == 0) ||
-                     (entry.second != scale * vals[r][entry.first]);
+            const int col = cols[r][k - I[r]];
+            wrong += (J[k] != col) || (D[k] != scale * vals[r][col]);
          }
       }
       REQUIRE(wrong == 0);
@@ -163,7 +146,6 @@ static void TestFixedEntryOrder(int order, int vdim, Ordering::Type ordering,
    ea *= 2.0;
    R.FillJAndData(ea, A);
    check(A, 2.0);
-   ElementRestriction::SetFixedEntryOrder(fixed_before);
 }
 
 TEST_CASE("FA Fixed Entry Order", "[AssemblyLevel][GPU]")
@@ -171,6 +153,5 @@ TEST_CASE("FA Fixed Entry Order", "[AssemblyLevel][GPU]")
    const int order = GENERATE(1, 2);
    const int vdim = GENERATE(1, 3);
    const auto ordering = GENERATE(Ordering::byNODES, Ordering::byVDIM);
-   const bool fixed = GENERATE(true, false);
-   TestFixedEntryOrder(order, vdim, ordering, fixed);
+   TestFixedEntryOrder(order, vdim, ordering);
 }
