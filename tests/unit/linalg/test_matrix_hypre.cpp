@@ -544,6 +544,55 @@ TEST_CASE("HypreParMatrix eliminations match the host", "[Parallel], [GPU]")
    }
 }
 
+TEST_CASE("HypreParMatrix column elimination of a rectangular matrix",
+          "[Parallel], [GPU]")
+{
+   // A constraint-like matrix: rows from a scalar order-1 space, columns from
+   // a vector space (more columns than rows)
+   const int order = GENERATE(1, 2);
+   CAPTURE(order);
+
+   Mesh smesh = Mesh::MakeCartesian3D(4, 3, 3, Element::HEXAHEDRON);
+   ParMesh mesh(MPI_COMM_WORLD, smesh);
+   smesh.Clear();
+   H1_FECollection fec(order, 3), fec_test(1, 3);
+   ParFiniteElementSpace fes(&mesh, &fec, 3, Ordering::byVDIM);
+   ParFiniteElementSpace fes_test(&mesh, &fec_test);
+
+   ParMixedBilinearForm b(&fes, &fes_test);
+   b.AddDomainIntegrator(new VectorDivergenceIntegrator);
+   b.Assemble();
+   b.Finalize();
+   std::unique_ptr<HypreParMatrix> B0(b.ParallelAssemble());
+   REQUIRE(B0->Height() < B0->Width());
+
+   Array<int> ess_bdr(mesh.bdr_attributes.Max());
+   ess_bdr = 0;
+   ess_bdr[0] = 1;
+   ess_bdr[4] = 1;
+   Array<int> list;
+   fes.GetEssentialTrueDofs(ess_bdr, list);
+
+   Vector x(B0->Width()), y0(B0->Height()), y(B0->Height()), ye(B0->Height());
+   x.UseDevice(true);
+   y0.UseDevice(true);
+   y.UseDevice(true);
+   ye.UseDevice(true);
+   x.Randomize(1);
+   B0->Mult(x, y0);
+
+   HypreParMatrix B(*B0), B_ref(*B0);
+   std::unique_ptr<HypreParMatrix> Be(B.EliminateCols(list));
+   std::unique_ptr<HypreParMatrix> Be_ref(HostEliminateAAe(B_ref, list, 1));
+   REQUIRE(CountDifferences(B, B_ref) == 0);
+   REQUIRE(CountDifferences(*Be, *Be_ref) == 0);
+   B.Mult(x, y);
+   Be->Mult(x, ye);
+   y += ye;
+   y -= y0;
+   REQUIRE(y.Normlinf() == MFEM_Approx(0.0, 1e-12 * y0.Normlinf()));
+}
+
 #endif // MFEM_USE_MPI
 
 } // namespace mfem

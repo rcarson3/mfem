@@ -2392,9 +2392,11 @@ static bool EliminateOnDevice()
     entries from A to Ae in the order of A: in an eliminated row all entries,
     with the identity left on the diagonal of A (A - I in Ae), in the other rows
     the entries in eliminated columns. As in the host version, the diagonal
-    entry comes first in every row of the diagonal block of Ae, and the columns
-    of the off-diagonal block of Ae are the columns of A used by Ae, in the
-    order of A. */
+    entry comes first in every row of the diagonal block of Ae when that block
+    is square (hypre_CSRMatrixReorder() leaves a rectangular block as it is),
+    and the columns of the off-diagonal block of Ae are the columns of A used by
+    Ae, in the order of A. With @a ignore_rows, A may be rectangular (only
+    columns are eliminated); otherwise it must be square. */
 static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
                                            hypre_ParCSRMatrix **Ae,
                                            const Array<int> &rows_cols,
@@ -2404,16 +2406,21 @@ static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
    hypre_CSRMatrix *A_diag = hypre_ParCSRMatrixDiag(A);
    hypre_CSRMatrix *A_offd = hypre_ParCSRMatrixOffd(A);
    const HYPRE_Int nrows = hypre_CSRMatrixNumRows(A_diag);
+   const HYPRE_Int diag_ncols = hypre_CSRMatrixNumCols(A_diag);
    const HYPRE_Int offd_ncols = hypre_CSRMatrixNumCols(A_offd);
    const bool elim_rows = !ignore_rows;
+   const bool diag_first = (nrows == diag_ncols);
+   MFEM_VERIFY(ignore_rows || diag_first,
+               "eliminating rows and columns needs a square matrix");
 
    const int n_elim = rows_cols.Size();
    const auto d_rows_cols = rows_cols.GetMemory().Read(
                                GetHypreForallMemoryClass(), n_elim);
 
-   // Mark the local rows (and, A being square, the local columns) to
-   // eliminate, and start the exchange that marks the off-diagonal columns
-   HYPRE_Int *eliminate_row = mfem_hypre_CTAlloc(HYPRE_Int, nrows);
+   // Mark the local columns (and, A being square when rows are eliminated,
+   // the local rows) to eliminate, and start the exchange that marks the
+   // off-diagonal columns
+   HYPRE_Int *eliminate_row = mfem_hypre_CTAlloc(HYPRE_Int, diag_ncols);
    HYPRE_Int *eliminate_col = mfem_hypre_CTAlloc(HYPRE_Int, offd_ncols);
    mfem::hypre_forall(n_elim, [=] MFEM_HOST_DEVICE (int i)
    {
@@ -2500,6 +2507,7 @@ static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
             }
          }
          // Diagonal entry first, as hypre_CSRMatrixReorder() does
+         if (!diag_first) { return; }
          for (k = Ae_I[i]; k < Ae_I[i+1]; k++)
          {
             if (Ae_J[k] == i)
