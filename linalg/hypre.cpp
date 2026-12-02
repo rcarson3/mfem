@@ -686,7 +686,9 @@ void HypreParMatrix::Write(MemoryClass mc, bool set_diag, bool set_offd)
 
 // Moves the matrix to hypre's memory space when a host access (HostRead(),
 // HostReadWrite(), ...) has left it elsewhere: hypre runs its kernels where the
-// matrix is, whatever memory the vectors or the other matrices live in.
+// matrix is, whatever memory the vectors or the other matrices live in. After
+// HostRead() the device copy is still valid and the move only resets pointers;
+// after HostReadWrite() it copies the matrix from the host to the device.
 static void HypreReadIfMoved(const HypreParMatrix &mat)
 {
 #if MFEM_HYPRE_VERSION >= 21800
@@ -2027,6 +2029,7 @@ void HypreParMatrix::MultTranspose(real_t a, const Vector &x,
 HYPRE_Int HypreParMatrix::Mult(HYPRE_ParVector x, HYPRE_ParVector y,
                                real_t a, real_t b) const
 {
+   HypreReadIfMoved(*this);
    return hypre_ParCSRMatrixMatvec(a, A, (hypre_ParVector *) x, b,
                                    (hypre_ParVector *) y);
 }
@@ -4186,6 +4189,8 @@ void HypreSmoother::SetOperator(const Operator &op)
    X1 = X0 = Z = V = B = X = NULL;
    auxB.Reset(); auxX.Reset();
 
+   HypreReadIfMoved(*A);
+
    if (type >= 1 && type <= 4)
    {
       hypre_ParCSRComputeL1Norms(*A, type, NULL, &l1_norms);
@@ -4344,6 +4349,8 @@ void HypreSmoother::Mult(const HypreParVector &b, HypreParVector &x) const
       mfem_error("HypreSmoother::Mult (...) : HypreParMatrix A is missing");
       return;
    }
+
+   HypreReadIfMoved(*A);
 
    // TODO: figure out where each function needs A, b, and x ...
 

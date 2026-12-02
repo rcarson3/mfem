@@ -415,6 +415,16 @@ real_t ParNormlp(const Vector &vec, real_t p, MPI_Comm comm);
 
 
 /// Wrapper for hypre's ParCSR matrix class
+/** When hypre runs on a GPU, a host access (HostRead(), HostReadWrite(), ...)
+    leaves the matrix on the host, while hypre runs its kernels where the matrix
+    is. The methods that run hypre kernels on the matrix first move it back to
+    hypre's memory space: Mult(), MultTranspose(), GetDiag(Vector &),
+    Transpose(), FNorm(), EliminateRowsCols(const Array<int> &),
+    EliminateCols(), EliminateRows(), and the functions ParMult(), RAP(), Add()
+    and ParAdd(); so do HypreSolver::Setup() and HypreSolver::Mult(), and
+    HypreSmoother::SetOperator() and HypreSmoother::Mult(). Other uses of the
+    hypre_ParCSRMatrix, raw hypre calls included, need HypreRead() after a host
+    access. */
 class HypreParMatrix : public Operator
 {
 private:
