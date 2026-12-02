@@ -671,6 +671,8 @@ public:
    inline HYPRE_BigInt N() const { return A->global_num_cols; }
 
    /// Get the local diagonal of the matrix.
+   /** Searches each row of the diagonal block for its diagonal entry; a row
+       that stores no diagonal entry gives 0. */
    void GetDiag(Vector &diag) const;
    /// Get the local diagonal block. NOTE: 'diag' will not own any data.
    void GetDiag(SparseMatrix &diag) const;
@@ -903,14 +905,23 @@ public:
    /** Eliminate rows and columns from the matrix and store the eliminated
        elements in a new matrix Ae (returned), so that the modified matrix and
        Ae sum to the original matrix. */
+   /** @a rows_cols holds local indices, in any order. The elimination runs
+       where hypre keeps the matrix (on the device when hypre runs on a GPU and
+       MFEM has a CUDA or HIP device), so @a rows_cols is read there: an Array
+       read on the host afterwards must be read through HostRead(). A local
+       diagonal block that is not square (row and column partitions that
+       differ) is eliminated on the host. */
    HypreParMatrix* EliminateRowsCols(const Array<int> &rows_cols);
 
    /** Eliminate columns from the matrix and store the eliminated elements in a
        new matrix Ae (returned) so that the modified matrix and Ae sum to the
        original matrix. */
+   /** The matrix may be rectangular. As in EliminateRowsCols(), @a cols holds
+       local indices in any order, and is read where hypre runs. */
    HypreParMatrix* EliminateCols(const Array<int> &cols);
 
    /// Eliminate rows from the diagonal and off-diagonal blocks of the matrix.
+   /** As in EliminateRowsCols(), @a rows is read where hypre runs. */
    void EliminateRows(const Array<int> &rows);
 
    /** @brief Eliminate essential BC specified by @a ess_dof_list from the
@@ -1001,6 +1012,9 @@ public:
 
    /// @brief Return the Frobenius norm of the matrix (or 0 if the underlying
    /// hypre matrix is NULL)
+   /** When hypre runs on a GPU, the sum of the squares runs on the device; its
+       rounding differs from the host sum's, so CPU and GPU results can differ
+       in the last bits. */
    real_t FNorm() const;
 
    /// Calls hypre's destroy function

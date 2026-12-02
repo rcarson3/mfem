@@ -8,6 +8,29 @@
                                https://mfem.org
 
 
+Version 4.10.1 (development)
+============================
+
+GPU computing
+-------------
+- HypreParMatrix::EliminateRowsCols, EliminateCols and EliminateRows now run
+  where hypre keeps the matrix, on the device when hypre runs on a GPU, with
+  the same result, entry by entry, as before (on the host, without the binary
+  searches of the previous code). The index arrays are read there.
+
+- HypreParMatrix methods that run hypre kernels (Mult, MultTranspose, GetDiag,
+  Transpose, FNorm, the eliminations), the functions ParMult, RAP, Add and
+  ParAdd, HypreSolver and HypreSmoother now move a matrix that a host access
+  left on the host back to hypre's memory space. HypreParMatrix::GetDiag finds
+  the diagonal entry anywhere in its row (0 if the row has none), ParMult keeps
+  the diagonal entry first in the rows of a square product on the GPU, and
+  FNorm sums on the device.
+
+- Full assembly (ElementRestriction::FillJAndData) gives every entry a fixed
+  place in its row, so on device and OpenMP backends the assembled matrix no
+  longer depends on the order in which threads run.
+
+
 Version 4.10, released on Sep 1, 2026
 =====================================
 
