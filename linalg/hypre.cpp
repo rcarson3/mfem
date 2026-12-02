@@ -3466,9 +3466,11 @@ HypreParMatrix * ParMult(const HypreParMatrix *A, const HypreParMatrix *B,
    if (HypreUsingGPU())
    {
       ab = hypre_ParCSRMatMat(*A, *B);
+#if MFEM_HYPRE_VERSION >= 22100
       // hypre_ParMatmul() keeps the diagonal entry first in every row of a
       // square product (as RAP() and Transpose() do); the device product does
-      // not. Same test as hypre_ParMatmul().
+      // not. Same test as hypre_ParMatmul(). hypre_CSRMatrixReorder() runs on
+      // device data since hypre 2.21 (hypre_CSRMatrixMoveDiagFirstDevice()).
       hypre_CSRMatrix *ab_diag = hypre_ParCSRMatrixDiag(ab);
       if (hypre_CSRMatrixNumRows(ab_diag) == hypre_CSRMatrixNumCols(ab_diag) &&
           hypre_ParCSRMatrixGlobalNumRows(ab) ==
@@ -3476,6 +3478,7 @@ HypreParMatrix * ParMult(const HypreParMatrix *A, const HypreParMatrix *B,
       {
          hypre_CSRMatrixReorder(ab_diag);
       }
+#endif
    }
    else
 #endif
