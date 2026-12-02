@@ -352,6 +352,9 @@ static MFEM_HOST_DEVICE int GetMinElt(const int *my_elts, const int nbElts,
    return min_el;
 }
 
+// Index spaces of the fill kernels below: l_dof and i_E (j_E) index the
+// E-vector (e*dof + local dof), i_L (j_L) the L-vector dofs, and i_V (j_V) the
+// L-vector vdofs, i.e. the rows (columns) of the assembled matrix.
 void ElementRestriction::RowEntryCounts(Array<int> &counts) const
 {
    const int vd = vdim;
@@ -435,6 +438,9 @@ void ElementRestriction::SetupRowEntryOffsets(const Array<int> &counts) const
       for (int k = d_offsets[i_L]; k < d_offsets[i_L+1]; k++)
       {
          const int i_E = d_indices[k];
+         // Full assembly through this restriction is for spaces without
+         // sign-flipped dofs (H1), whose indices are not negative
+         MFEM_ASSERT_KERNEL(i_E >= 0, "negative (sign-flipped) dof index");
          if (i_E == l_dof) { break; }
          start += d_counts[i_E];
       }
