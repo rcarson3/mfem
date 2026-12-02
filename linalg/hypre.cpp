@@ -2306,13 +2306,15 @@ static void get_sorted_rows_cols(const Array<int> &rows_cols,
 }
 
 /** Start the exchange that marks in @a eliminate_col, of size the number of
-    columns of the off-diagonal block of @a A, the columns whose rows are marked
-    in @a eliminate_row by their owner (a matvec communication pattern). The
-    arrays are in hypre's memory space. Allocates the send buffer
-    @a int_buf_data; the caller finishes the exchange with
-    hypre_ParCSRCommHandleDestroy() and then frees @a int_buf_data. */
+    columns of the off-diagonal block of @a A, the columns that their owners
+    marked in @a marked_local, of size the number of columns of their diagonal
+    block (a matvec communication pattern: the owner of a column sends its mark
+    to the ranks whose off-diagonal block uses it). The arrays are in hypre's
+    memory space. Allocates the send buffer @a int_buf_data; the caller
+    finishes the exchange with hypre_ParCSRCommHandleDestroy() and then frees
+    @a int_buf_data. */
 static hypre_ParCSRCommHandle *StartEliminatedColumnExchange(
-   hypre_ParCSRMatrix *A, const HYPRE_Int *eliminate_row,
+   hypre_ParCSRMatrix *A, const HYPRE_Int *marked_local,
    HYPRE_Int *eliminate_col, HYPRE_Int *&int_buf_data)
 {
    // Make sure A has a communication package
@@ -2322,7 +2324,6 @@ static hypre_ParCSRCommHandle *StartEliminatedColumnExchange(
       hypre_MatvecCommPkgCreate(A);
       comm_pkg = hypre_ParCSRMatrixCommPkg(A);
    }
-
 
    HYPRE_Int num_sends = hypre_ParCSRCommPkgNumSends(comm_pkg);
    HYPRE_Int int_buf_sz = hypre_ParCSRCommPkgSendMapStart(comm_pkg, num_sends);
@@ -2343,9 +2344,11 @@ static hypre_ParCSRCommHandle *StartEliminatedColumnExchange(
    mfem::hypre_forall(int_buf_sz, [=] MFEM_HOST_DEVICE (int i)
    {
       int k = send_map_elmts[i];
-      int_buf_data[i] = eliminate_row[k];
+      int_buf_data[i] = marked_local[k];
    });
 
+   // Job 11 of hypre_ParCSRCommHandleCreate(): an exchange of integers, from
+   // the send buffer to the receive buffer (in matvec direction)
 #if defined(HYPRE_USING_GPU)
    if (HypreUsingGPU())
    {
@@ -2363,14 +2366,14 @@ static hypre_ParCSRCommHandle *StartEliminatedColumnExchange(
 #endif
       // Try to use device-aware MPI for the communication if available
       return hypre_ParCSRCommHandleCreate_v2(
-                       11, comm_pkg, HYPRE_MEMORY_DEVICE, int_buf_data,
-                       HYPRE_MEMORY_DEVICE, eliminate_col);
+                11, comm_pkg, HYPRE_MEMORY_DEVICE, int_buf_data,
+                HYPRE_MEMORY_DEVICE, eliminate_col);
    }
    else
 #endif
    {
       return hypre_ParCSRCommHandleCreate(
-                       11, comm_pkg, int_buf_data, eliminate_col );
+                11, comm_pkg, int_buf_data, eliminate_col );
    }
 }
 
