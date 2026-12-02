@@ -2377,35 +2377,59 @@ static hypre_ParCSRCommHandle *StartEliminatedColumnExchange(
    }
 }
 
-#if defined(HYPRE_USING_GPU) && MFEM_HYPRE_VERSION >= 21800
-/// Whether the eliminations below run on the device.
-static bool EliminateOnDevice()
+#if MFEM_HYPRE_VERSION >= 21800
+/** Whether the eliminations below can run where hypre keeps the matrix: on the
+    host when hypre runs there, on the device when hypre runs on a GPU and MFEM
+    has a CUDA or HIP device (whose scan they use).
+
+    On the device, the kernels of MFEM (mfem::hypre_forall(), InclusiveScan())
+    and those of hypre are ordered only through the CUDA/HIP legacy default
+    stream: MFEM launches on stream 0, and hypre creates its streams blocking
+    (cudaStreamDefault / hipStreamDefault). A build with a per-thread default
+    stream, or a hypre that creates non-blocking streams, would need explicit
+    synchronization here, as in EliminateBC(). */
+static bool EliminateWhereHypreRuns()
 {
-   return HypreUsingGPU() &&
+   return !HypreUsingGPU() ||
           Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK);
 }
 
-/** Device version of internal::hypre_ParCSRMatrixEliminateAAe(): gives the
-    same A and Ae, entry by entry (the same entries in the same order, with the
-    same values). A is in hypre's memory space and Ae is created there.
+/** Eliminates the rows and columns @a rows_cols of @a A (only the columns with
+    @a ignore_rows), storing the eliminated entries in a new matrix @a Ae so
+    that the modified A and Ae sum to the original A. Gives the same A and Ae,
+    entry by entry (the same entries in the same order, with the same values),
+    as internal::hypre_ParCSRMatrixEliminateAAe(), whose diagram shows the
+    result. A is in hypre's memory space and Ae is created there; the kernels
+    run on the host or on the device, wherever hypre runs.
+
+    Each rank stores its rows of A in two CSR blocks: the 'diag' block holds
+    the columns the rank owns (locally numbered, so for a square matrix with
+    equal row and column partitions local column k is also local row k), the
+    'offd' block the columns owned by other ranks (numbered locally through
+    col_map_offd). Which of the offd columns are eliminated is known only to
+    their owners, hence the exchange.
 
     Rows and columns to eliminate are marked in an array instead of found by a
-    binary search. One thread per row counts the entries of the row of Ae,
-    a scan gives the row offsets of Ae, and one thread per row then moves the
-    entries from A to Ae in the order of A: in an eliminated row all entries,
-    with the identity left on the diagonal of A (A - I in Ae), in the other rows
-    the entries in eliminated columns. As in the host version, the diagonal
-    entry comes first in every row of the diagonal block of Ae when that block
-    is square (hypre_CSRMatrixReorder() leaves a rectangular block as it is),
-    and the columns of the off-diagonal block of Ae are the columns of A used by
-    Ae, in the order of A. With @a ignore_rows, A may be rectangular (only
-    columns are eliminated); otherwise it must be square. */
-static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
-                                           hypre_ParCSRMatrix **Ae,
-                                           const Array<int> &rows_cols,
-                                           bool ignore_rows)
+    binary search in a sorted list. Per block, one thread per row counts the
+    entries of the row of Ae, a scan gives the row offsets of Ae, and one thread
+    per row then moves the entries from A to Ae in the order of A: in an
+    eliminated row all entries, with the identity left on the diagonal of A
+    (A - I in Ae), in the other rows the entries in eliminated columns. As in
+    the host version, the diagonal entry comes first in every row of the diag
+    block of Ae when that block is square (hypre_CSRMatrixReorder() leaves a
+    rectangular block as it is), and the columns of the offd block of Ae are
+    the columns of A used by Ae, in the order of A.
+
+    With @a ignore_rows, the diag block may be rectangular. Otherwise it must be
+    square (the caller falls back to the host version). The indices in
+    @a rows_cols must be valid local indices; duplicates are allowed. */
+static void ParCSRMatrixEliminateAAe(hypre_ParCSRMatrix *A,
+                                     hypre_ParCSRMatrix **Ae,
+                                     const Array<int> &rows_cols,
+                                     bool ignore_rows)
 {
    const HYPRE_MemoryLocation hypre_ml = GetHypreMemoryLocation();
+   const bool on_device = HypreUsingGPU();
    hypre_CSRMatrix *A_diag = hypre_ParCSRMatrixDiag(A);
    hypre_CSRMatrix *A_offd = hypre_ParCSRMatrixOffd(A);
    const HYPRE_Int nrows = hypre_CSRMatrixNumRows(A_diag);
@@ -2413,25 +2437,24 @@ static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
    const HYPRE_Int offd_ncols = hypre_CSRMatrixNumCols(A_offd);
    const bool elim_rows = !ignore_rows;
    const bool diag_first = (nrows == diag_ncols);
-   MFEM_VERIFY(ignore_rows || diag_first,
-               "eliminating rows and columns needs a square matrix");
+   MFEM_ASSERT(ignore_rows || diag_first,
+               "eliminating rows needs a square diag block");
 
    const int n_elim = rows_cols.Size();
    const auto d_rows_cols = rows_cols.GetMemory().Read(
                                GetHypreForallMemoryClass(), n_elim);
 
-   // Mark the local columns (and, A being square when rows are eliminated,
-   // the local rows) to eliminate, and start the exchange that marks the
-   // off-diagonal columns
-   HYPRE_Int *eliminate_row = mfem_hypre_CTAlloc(HYPRE_Int, diag_ncols);
-   HYPRE_Int *eliminate_col = mfem_hypre_CTAlloc(HYPRE_Int, offd_ncols);
+   // Mark the local columns to eliminate (for a square diag block, the local
+   // rows too), and start the exchange that marks the offd columns
+   HYPRE_Int *eliminate_diag_col = mfem_hypre_CTAlloc(HYPRE_Int, diag_ncols);
+   HYPRE_Int *eliminate_offd_col = mfem_hypre_CTAlloc(HYPRE_Int, offd_ncols);
    mfem::hypre_forall(n_elim, [=] MFEM_HOST_DEVICE (int i)
    {
-      eliminate_row[d_rows_cols[i]] = 1;
+      eliminate_diag_col[d_rows_cols[i]] = 1;
    });
    HYPRE_Int *int_buf_data;
    hypre_ParCSRCommHandle *comm_handle =
-      StartEliminatedColumnExchange(A, eliminate_row, eliminate_col,
+      StartEliminatedColumnExchange(A, eliminate_diag_col, eliminate_offd_col,
                                     int_buf_data);
 
    *Ae = hypre_ParCSRMatrixCreate(hypre_ParCSRMatrixComm(A),
@@ -2448,16 +2471,19 @@ static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
    hypre_CSRMatrix *Ae_offd = hypre_ParCSRMatrixOffd(*Ae);
 
    // Row offsets of a block of Ae from the entry counts of its rows, written
-   // to I[1..nrows]; returns the number of entries
+   // to I[1..nrows]; returns the number of entries. The scan is in place,
+   // which MFEM documents for InclusiveScan() and CUB supports; hipCUB is not
+   // tested in place by MFEM's unit tests.
    auto row_offsets = [=](HYPRE_Int *I)
    {
-      InclusiveScan(true, I + 1, I + 1, nrows);
+      InclusiveScan(on_device, I + 1, I + 1, nrows);
       HYPRE_Int nnz;
       hypre_TMemcpy(&nnz, I + nrows, HYPRE_Int, 1, HYPRE_MEMORY_HOST, hypre_ml);
       return nnz;
    };
 
-   // Diagonal block, overlapping the exchange
+   // Diag block, overlapping the exchange. A row is eliminated when its local
+   // index is marked: the diag block is square then.
    {
       const HYPRE_Int *A_I = hypre_CSRMatrixI(A_diag);
       const HYPRE_Int *A_J = hypre_CSRMatrixJ(A_diag);
@@ -2469,7 +2495,7 @@ static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
          if (k == 0) { Ae_I[0] = 0; return; }
          const int i = k - 1;
          HYPRE_Int count = 0;
-         if (elim_rows && eliminate_row[i])
+         if (elim_rows && eliminate_diag_col[i])
          {
             count = A_I[i+1] - A_I[i];
          }
@@ -2477,7 +2503,7 @@ static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
          {
             for (HYPRE_Int j = A_I[i]; j < A_I[i+1]; j++)
             {
-               count += eliminate_row[A_J[j]];
+               count += eliminate_diag_col[A_J[j]];
             }
          }
          Ae_I[k] = count;
@@ -2488,7 +2514,7 @@ static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
       real_t *Ae_data = mfem_hypre_TAlloc(real_t, nnz);
       mfem::hypre_forall(nrows, [=] MFEM_HOST_DEVICE (int i)
       {
-         const bool elim_row = elim_rows && eliminate_row[i];
+         const bool elim_row = elim_rows && eliminate_diag_col[i];
          HYPRE_Int k = Ae_I[i];
          for (HYPRE_Int j = A_I[i]; j < A_I[i+1]; j++)
          {
@@ -2501,7 +2527,7 @@ static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
                A_data[j] = a;
                k++;
             }
-            else if (eliminate_row[col])
+            else if (eliminate_diag_col[col])
             {
                Ae_J[k] = col;
                Ae_data[k] = A_data[j];
@@ -2535,7 +2561,7 @@ static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
    hypre_ParCSRCommHandleDestroy(comm_handle);
    mfem_hypre_TFree(int_buf_data);
 
-   // Off-diagonal block
+   // Offd block
    {
       const HYPRE_Int *A_I = hypre_CSRMatrixI(A_offd);
       const HYPRE_Int *A_J = hypre_CSRMatrixJ(A_offd);
@@ -2548,12 +2574,12 @@ static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
       {
          if (k == 0) { Ae_I[0] = 0; return; }
          const int i = k - 1;
-         const bool elim_row = elim_rows && eliminate_row[i];
+         const bool elim_row = elim_rows && eliminate_diag_col[i];
          HYPRE_Int count = 0;
          for (HYPRE_Int j = A_I[i]; j < A_I[i+1]; j++)
          {
             const HYPRE_Int col = A_J[j];
-            if (elim_row || eliminate_col[col])
+            if (elim_row || eliminate_offd_col[col])
             {
                col_mark[col] = 1;
                count++;
@@ -2563,8 +2589,9 @@ static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
       });
       const HYPRE_Int nnz = row_offsets(Ae_I);
 
-      // The columns of Ae: those of A marked above, in the same order (the
-      // interface columns, few: on the host)
+      // The columns of Ae: those of A marked above, in the same order. These
+      // are among the off-rank columns of this rank (a surface-sized set),
+      // compacted on the host, where col_map_offd lives.
       HYPRE_Int *h_col_mark = mfem_hypre_TAlloc_host(HYPRE_Int, offd_ncols);
       hypre_TMemcpy(h_col_mark, col_mark, HYPRE_Int, offd_ncols,
                     HYPRE_MEMORY_HOST, hypre_ml);
@@ -2594,12 +2621,12 @@ static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
       real_t *Ae_data = mfem_hypre_TAlloc(real_t, nnz);
       mfem::hypre_forall(nrows, [=] MFEM_HOST_DEVICE (int i)
       {
-         const bool elim_row = elim_rows && eliminate_row[i];
+         const bool elim_row = elim_rows && eliminate_diag_col[i];
          HYPRE_Int k = Ae_I[i];
          for (HYPRE_Int j = A_I[i]; j < A_I[i+1]; j++)
          {
             const HYPRE_Int col = A_J[j];
-            if (elim_row || eliminate_col[col])
+            if (elim_row || eliminate_offd_col[col])
             {
                Ae_J[k] = col_remap[col];
                Ae_data[k] = A_data[j];
@@ -2619,16 +2646,17 @@ static void ParCSRMatrixEliminateAAeDevice(hypre_ParCSRMatrix *A,
       hypre_ParCSRMatrixColMapOffd(*Ae) = Ae_col_map_offd;
    }
 
-   mfem_hypre_TFree(eliminate_col);
-   mfem_hypre_TFree(eliminate_row);
+   mfem_hypre_TFree(eliminate_offd_col);
+   mfem_hypre_TFree(eliminate_diag_col);
 
    hypre_ParCSRMatrixSetNumNonzeros(*Ae);
    hypre_MatvecCommPkgCreate(*Ae);
 }
 
-/// Device version of internal::hypre_ParCSRMatrixEliminateRows().
-static void ParCSRMatrixEliminateRowsDevice(hypre_ParCSRMatrix *A,
-                                            const Array<int> &rows)
+/// Zeroes the rows @a rows of both blocks of @a A, where hypre runs: the same
+/// result as internal::hypre_ParCSRMatrixEliminateRows().
+static void ParCSRMatrixEliminateRows(hypre_ParCSRMatrix *A,
+                                      const Array<int> &rows)
 {
    const int n_rows = rows.Size();
    const auto d_rows = rows.GetMemory().Read(GetHypreForallMemoryClass(),
@@ -2645,7 +2673,7 @@ static void ParCSRMatrixEliminateRowsDevice(hypre_ParCSRMatrix *A,
       });
    }
 }
-#endif // HYPRE_USING_GPU && MFEM_HYPRE_VERSION >= 21800
+#endif // MFEM_HYPRE_VERSION >= 21800
 
 void HypreParMatrix::Threshold(real_t threshold)
 {
@@ -2788,11 +2816,16 @@ void HypreParMatrix::EliminateRowsCols(const Array<int> &rows_cols,
 HypreParMatrix* HypreParMatrix::EliminateRowsCols(const Array<int> &rows_cols)
 {
    hypre_ParCSRMatrix* Ae;
-#if defined(HYPRE_USING_GPU) && MFEM_HYPRE_VERSION >= 21800
-   if (EliminateOnDevice())
+#if MFEM_HYPRE_VERSION >= 21800
+   // A diag block that is not square (row and column partitions that differ
+   // locally) takes the host version below, which reads local index k as both
+   // row and column.
+   const hypre_CSRMatrix *A_diag = hypre_ParCSRMatrixDiag(A);
+   if (EliminateWhereHypreRuns() &&
+       hypre_CSRMatrixNumRows(A_diag) == hypre_CSRMatrixNumCols(A_diag))
    {
       HypreReadWrite();
-      ParCSRMatrixEliminateAAeDevice(A, &Ae, rows_cols, false);
+      ParCSRMatrixEliminateAAe(A, &Ae, rows_cols, false);
       return new HypreParMatrix(Ae, true);
    }
 #endif
@@ -2811,11 +2844,11 @@ HypreParMatrix* HypreParMatrix::EliminateRowsCols(const Array<int> &rows_cols)
 HypreParMatrix* HypreParMatrix::EliminateCols(const Array<int> &cols)
 {
    hypre_ParCSRMatrix* Ae;
-#if defined(HYPRE_USING_GPU) && MFEM_HYPRE_VERSION >= 21800
-   if (EliminateOnDevice())
+#if MFEM_HYPRE_VERSION >= 21800
+   if (EliminateWhereHypreRuns())
    {
       HypreReadWrite();
-      ParCSRMatrixEliminateAAeDevice(A, &Ae, cols, true);
+      ParCSRMatrixEliminateAAe(A, &Ae, cols, true);
       return new HypreParMatrix(Ae, true);
    }
 #endif
@@ -2835,11 +2868,11 @@ void HypreParMatrix::EliminateRows(const Array<int> &rows)
 {
    if (rows.Size() > 0)
    {
-#if defined(HYPRE_USING_GPU) && MFEM_HYPRE_VERSION >= 21800
-      if (EliminateOnDevice())
+#if MFEM_HYPRE_VERSION >= 21800
+      if (EliminateWhereHypreRuns())
       {
          HypreReadWrite();
-         ParCSRMatrixEliminateRowsDevice(A, rows);
+         ParCSRMatrixEliminateRows(A, rows);
          return;
       }
 #endif
