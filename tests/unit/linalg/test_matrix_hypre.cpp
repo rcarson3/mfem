@@ -325,8 +325,10 @@ TEST_CASE("HypreParMatrix after a host access", "[Parallel], [GPU]")
       {
          A->HostRead();
          const hypre_ParCSRMatrix *h = *A;
-         for (const hypre_CSRMatrix *csr :
-      {hypre_ParCSRMatrixDiag(h), hypre_ParCSRMatrixOffd(h)})
+         const hypre_CSRMatrix *blocks[2] = {hypre_ParCSRMatrixDiag(h),
+                                             hypre_ParCSRMatrixOffd(h)
+                                            };
+         for (const hypre_CSRMatrix *csr : blocks)
          {
             for (int k = 0; k < csr->num_nonzeros; k++)
             {
@@ -364,6 +366,42 @@ TEST_CASE("HypreParMatrix after a host access", "[Parallel], [GPU]")
       REQUIRE(InHypreMemory(*A));
       d -= d_ref;
       REQUIRE(d.Normlinf() == 0.0);
+   }
+
+   SECTION("Solvers and smoothers move the matrix back")
+   {
+      // Set up and apply each preconditioner on a matrix that a host access
+      // left on the host. Reference: the same preconditioner applied with the
+      // matrix in hypre's memory.
+      const Vector &b = y_ref;
+      Vector z(A->Height()), z_ref(A->Height()), r(A->Height());
+      z.UseDevice(true);
+      z_ref.UseDevice(true);
+      r.UseDevice(true);
+
+      A->HostRead();
+      HypreBoomerAMG amg(*A);
+      amg.SetPrintLevel(0);
+      amg.Mult(b, z_ref); // Setup() and Mult() after the host access
+      REQUIRE(InHypreMemory(*A));
+      A->Mult(z_ref, r);
+      r -= b;
+      REQUIRE(r.Norml2() < 0.5 * b.Norml2()); // one V-cycle reduces it
+      A->HostRead();
+      amg.Mult(b, z);
+      REQUIRE(InHypreMemory(*A));
+      z -= z_ref;
+      REQUIRE(z.Normlinf() == MFEM_Approx(0.0, 1e-12 * z_ref.Normlinf()));
+
+      A->HostRead();
+      HypreSmoother jacobi(*A, HypreSmoother::Jacobi); // SetOperator()
+      REQUIRE(InHypreMemory(*A));
+      jacobi.Mult(b, z_ref);
+      A->HostRead();
+      jacobi.Mult(b, z);
+      REQUIRE(InHypreMemory(*A));
+      z -= z_ref;
+      REQUIRE(z.Normlinf() == MFEM_Approx(0.0, 1e-12 * z_ref.Normlinf()));
    }
 }
 
@@ -463,22 +501,27 @@ TEST_CASE("HypreParMatrix eliminations match the host", "[Parallel], [GPU]")
    Vector velocity(velocity_data, 3);
    VectorConstantCoefficient vel(velocity);
    ConstantCoefficient lambda(1.0), mu(2.0);
-   ParBilinearForm a(&fes);
-   if (vdim == 1)
+   auto assemble = [&](int skip_zeros)
    {
-      a.AddDomainIntegrator(new DiffusionIntegrator);
-      a.AddDomainIntegrator(new MassIntegrator);
-      a.AddDomainIntegrator(new ConvectionIntegrator(vel));
-   }
-   else
-   {
-      a.AddDomainIntegrator(new VectorDiffusionIntegrator(vdim));
-      a.AddDomainIntegrator(new VectorMassIntegrator);
-      a.AddDomainIntegrator(new ElasticityIntegrator(lambda, mu));
-   }
-   a.Assemble();
-   a.Finalize();
-   std::unique_ptr<HypreParMatrix> A0(a.ParallelAssemble());
+      ParBilinearForm a(&fes);
+      if (vdim == 1)
+      {
+         a.AddDomainIntegrator(new DiffusionIntegrator);
+         a.AddDomainIntegrator(new MassIntegrator);
+         a.AddDomainIntegrator(new ConvectionIntegrator(vel));
+      }
+      else
+      {
+         a.AddDomainIntegrator(new VectorDiffusionIntegrator(vdim));
+         a.AddDomainIntegrator(new VectorMassIntegrator);
+         a.AddDomainIntegrator(new ElasticityIntegrator(lambda, mu));
+      }
+      a.Assemble();
+      a.Finalize(skip_zeros);
+      return a.ParallelAssemble();
+   };
+   // Without its zero entries, the vector matrix is not structurally symmetric
+   std::unique_ptr<HypreParMatrix> A0(assemble(1));
 
    // Two of the six faces, listed backwards (not sorted)
    Array<int> ess_bdr(mesh.bdr_attributes.Max());
@@ -542,6 +585,98 @@ TEST_CASE("HypreParMatrix eliminations match the host", "[Parallel], [GPU]")
       A_ref.HypreRead();
       REQUIRE(CountDifferences(A, A_ref) == 0);
    }
+
+   SECTION("A list on one rank only, and empty lists")
+   {
+      // Rank 0 eliminates; the other ranks learn of the eliminated columns of
+      // their off-diagonal blocks only through the exchange. Then no rank
+      // eliminates anything: Ae is the zero matrix.
+      int rank;
+      MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+      Array<int> empty;
+      const Array<int> *lists[2] = {(rank == 0) ? &list : &empty, &empty};
+      for (int k = 0; k < 2; k++)
+      {
+         const Array<int> *l = lists[k];
+         for (int ignore_rows = 0; ignore_rows < 2; ignore_rows++)
+         {
+            CAPTURE(l->Size(), ignore_rows);
+            HypreParMatrix A(*A0), A_ref(*A0);
+            std::unique_ptr<HypreParMatrix> Ae(ignore_rows ?
+                                               A.EliminateCols(*l) :
+                                               A.EliminateRowsCols(*l));
+            std::unique_ptr<HypreParMatrix> Ae_ref(
+               HostEliminateAAe(A_ref, *l, ignore_rows));
+            REQUIRE(CountDifferences(A, A_ref) == 0);
+            REQUIRE(CountDifferences(*Ae, *Ae_ref) == 0);
+            if (k == 1)
+            {
+               REQUIRE(Ae->NNZ() == 0);
+               REQUIRE(CountDifferences(A, *A0) == 0);
+            }
+         }
+      }
+   }
+
+   SECTION("EliminateBC")
+   {
+      // EliminateBC shares the exchange of the eliminations: with a unit
+      // diagonal it leaves the matrix of EliminateRowsCols. It finds the
+      // entry (j,i) to eliminate from the entry (i,j), so it needs a
+      // structurally symmetric matrix: keep the zero entries.
+      std::unique_ptr<HypreParMatrix> A_sym(assemble(0));
+      HypreParMatrix A(*A_sym), A_ref(*A_sym);
+      A.EliminateBC(sorted_list, Operator::DIAG_ONE);
+      std::unique_ptr<HypreParMatrix> Ae_ref(HostEliminateAAe(A_ref, list, 0));
+      REQUIRE(CountDifferences(A, A_ref) == 0);
+   }
+}
+
+TEST_CASE("HypreParMatrix eliminations on ranks without rows",
+          "[Parallel], [GPU]")
+{
+   // All elements on rank 0: the other ranks own no rows and no columns
+   Mesh smesh = Mesh::MakeCartesian3D(2, 2, 2, Element::HEXAHEDRON);
+   Array<int> partitioning(smesh.GetNE());
+   partitioning = 0;
+   ParMesh mesh(MPI_COMM_WORLD, smesh, partitioning.GetData());
+   smesh.Clear();
+   H1_FECollection fec(1, 3);
+   ParFiniteElementSpace fes(&mesh, &fec, 3, Ordering::byVDIM);
+   ConstantCoefficient lambda(1.0), mu(2.0);
+   ParBilinearForm a(&fes);
+   a.AddDomainIntegrator(new ElasticityIntegrator(lambda, mu));
+   a.Assemble();
+   a.Finalize();
+   std::unique_ptr<HypreParMatrix> A0(a.ParallelAssemble());
+
+   Array<int> ess_bdr(mesh.bdr_attributes.Size() ?
+                      mesh.bdr_attributes.Max() : 6);
+   ess_bdr = 0;
+   ess_bdr[0] = 1;
+   Array<int> list;
+   fes.GetEssentialTrueDofs(ess_bdr, list);
+
+   for (int ignore_rows = 0; ignore_rows < 2; ignore_rows++)
+   {
+      CAPTURE(ignore_rows);
+      HypreParMatrix A(*A0), A_ref(*A0);
+      std::unique_ptr<HypreParMatrix> Ae(ignore_rows ? A.EliminateCols(list) :
+                                         A.EliminateRowsCols(list));
+      std::unique_ptr<HypreParMatrix> Ae_ref(
+         HostEliminateAAe(A_ref, list, ignore_rows));
+      REQUIRE(CountDifferences(A, A_ref) == 0);
+      REQUIRE(CountDifferences(*Ae, *Ae_ref) == 0);
+   }
+   HypreParMatrix A(*A0), A_ref(*A0);
+   A.EliminateRows(list);
+   Array<HYPRE_Int> sorted(list.Size());
+   for (int i = 0; i < sorted.Size(); i++) { sorted[i] = list[i]; }
+   A_ref.HostReadWrite();
+   internal::hypre_ParCSRMatrixEliminateRows(A_ref, sorted.Size(),
+                                             sorted.GetData());
+   A_ref.HypreRead();
+   REQUIRE(CountDifferences(A, A_ref) == 0);
 }
 
 TEST_CASE("HypreParMatrix column elimination of a rectangular matrix",
