@@ -3210,16 +3210,21 @@ real_t HypreParMatrix::FNorm() const
       if (HypreUsingGPU())
       {
          // hypre_ParCSRMatrixNormFro() reads the entries on the host only:
-         // sum their squares where hypre keeps them instead.
+         // sum their squares where hypre keeps them instead. The entries are
+         // read through MFEM's Memory objects (mem_diag, mem_offd), which
+         // hold hypre's arrays as long as only MFEM replaces them.
+         // DropSmallEntries() lets hypre replace them without updating the
+         // Memory objects, which this read then misses.
          HypreReadIfMoved(*this);
          real_t normsqr_fro = 0.0;
-         for (const MemoryIJData *mem : {&mem_diag, &mem_offd})
+         const struct { const hypre_CSRMatrix *csr; const Memory<real_t> &data; }
+         blocks[2] = {{A->diag, mem_diag.data}, {A->offd, mem_offd.data}};
+         for (const auto &block : blocks)
          {
-            const hypre_CSRMatrix *csr = (mem == &mem_diag) ? A->diag : A->offd;
-            const int nnz = internal::to_int(csr->num_nonzeros);
+            const int nnz = internal::to_int(block.csr->num_nonzeros);
             if (nnz == 0) { continue; }
             Vector entries;
-            entries.NewMemoryAndSize(mem->data, nnz, false);
+            entries.NewMemoryAndSize(block.data, nnz, false);
             entries.UseDevice(true);
             normsqr_fro += entries * entries;
          }
