@@ -52,8 +52,10 @@ protected:
    Array<int> gather_map;
    /// For every E-vector dof e*dof + i: where the entries that element e adds
    /// to each row of dof i start, from the start of that row. Set up by the
-   /// first FillJAndData() that runs in parallel (on a device or with
-   /// OpenMP).
+   /// first FillI() (or FillJAndData()). They depend only on offsets, indices
+   /// and gather_map, which do not change after construction (a change of the
+   /// space rebuilds the restriction), so a set-up array of the right size is
+   /// valid.
    mutable Array<int> row_entry_offsets;
 
 public:
@@ -105,14 +107,11 @@ public:
 
        The I array of @a mat holds the row offsets of FillI() and is not
        changed. Every entry has a fixed place in its row, so the matrix is the
-       same, bit for bit, from run to run and on every device: element e adds
-       its entries to the rows of its local dof i in one block, after the
-       blocks of the elements listed before it for that dof (Indices()), with
-       the dofs j of e in increasing order.
-
-       When the fill runs sequentially on the host, the elements reach each
-       row in that order, and a counter per row places the entries without
-       the offsets computed (once) for a parallel fill. */
+       same, bit for bit, for the same @a ea_data, from run to run and on every
+       backend: element e adds its entries to the rows of its local dof i in
+       one block, after the blocks of the elements listed before it for that
+       dof (Indices()), with the dofs j of e in increasing order. The places
+       are computed once, from the entry counts of FillI(). */
    void FillJAndData(const Vector &ea_data, SparseMatrix &mat) const;
    /// @private Not part of the public interface (device kernel limitation).
    ///
@@ -121,14 +120,8 @@ public:
    void RowEntryCounts(Array<int> &counts) const;
    /// @private Not part of the public interface (device kernel limitation).
    ///
-   /// Computes row_entry_offsets from RowEntryCounts().
-   void SetupRowEntryOffsets() const;
-   /// @private Not part of the public interface (device kernel limitation).
-   ///
-   /// FillJAndData() with a counter per row (COUNTER, sequential host fill)
-   /// or with row_entry_offsets (parallel fill); both give the same matrix.
-   template <bool COUNTER>
-   void TFillJAndData(const Vector &ea_data, SparseMatrix &mat) const;
+   /// Computes row_entry_offsets from the RowEntryCounts() @a counts.
+   void SetupRowEntryOffsets(const Array<int> &counts) const;
    /// @private Not part of the public interface (device kernel limitation).
    ///
    /// Performs either MultTranspose or AddMultTranspose depending on the

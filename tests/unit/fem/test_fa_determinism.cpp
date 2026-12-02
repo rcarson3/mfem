@@ -70,9 +70,11 @@ TEST_CASE("FA Determinism", "[PartialAssembly][GPU]")
 // turn (increasing element, then increasing j), each coupling once, from the
 // first element that holds both; its value sums the element matrices of all
 // those elements in increasing order.
-static void TestFixedEntryOrder(int order, int vdim, Ordering::Type ordering)
+static void TestFixedEntryOrder(Element::Type type, int order, int vdim,
+                                Ordering::Type ordering)
 {
-   Mesh mesh = Mesh::MakeCartesian3D(3, 2, 2, Element::HEXAHEDRON);
+   // A tetrahedral mesh has more varied dof valences than a hexahedral one
+   Mesh mesh = Mesh::MakeCartesian3D(3, 2, 2, type);
    H1_FECollection fec(order, 3);
    FiniteElementSpace fes(&mesh, &fec, vdim, ordering);
    const ElementRestriction &R = static_cast<const ElementRestriction &>(
@@ -153,5 +155,7 @@ TEST_CASE("FA Fixed Entry Order", "[AssemblyLevel][GPU]")
    const int order = GENERATE(1, 2);
    const int vdim = GENERATE(1, 3);
    const auto ordering = GENERATE(Ordering::byNODES, Ordering::byVDIM);
-   TestFixedEntryOrder(order, vdim, ordering);
+   const auto type = GENERATE(Element::HEXAHEDRON, Element::TETRAHEDRON);
+   CAPTURE(order, vdim, ordering, type);
+   TestFixedEntryOrder(type, order, vdim, ordering);
 }
