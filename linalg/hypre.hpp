@@ -1058,6 +1058,32 @@ void BlockInverseScale(const HypreParMatrix *A, HypreParMatrix *C,
 HypreParMatrix *Add(real_t alpha, const HypreParMatrix &A,
                     real_t beta,  const HypreParMatrix &B);
 
+/** @brief Return a new matrix `C = alpha*A + beta*B`, the same as Add() but
+    allocating, on the device, only the memory of the result.
+
+    When hypre runs on a GPU, Add() calls hypre's device sum, which expands A
+    and B into (row, column, value) triplets, sorts them and compacts them:
+    about 32 bytes of workspace per entry of A and B besides the result. Here
+    one thread per row merges the rows of A and B into their place in C and
+    sorts them there, so the extra memory is only the offd column maps.
+
+    The result is that of Add(), entry for entry and in the same order (rows
+    sorted by column, the offd column map the sorted union of those of A and
+    B, the products alpha*a and beta*b rounded before they are summed),
+    provided that each row of A and of B holds each column at most once, as
+    the matrices hypre and MFEM assemble do. With repeated columns the entries
+    are still summed, but the order of the summation may differ from hypre's.
+
+    Calls Add() when hypre runs on the host (whose sum needs no workspace), when
+    MFEM has no CUDA or HIP device (the row offsets use its scan) or with hypre
+    older than 2.31.0. It is a separate function rather than an option of
+    Add(): the two give the same matrix, and the name states at the call site
+    that memory, not hypre's kernels, decided the choice.
+
+    A and B must use the same row and column partitions. */
+HypreParMatrix *AddLowMemory(real_t alpha, const HypreParMatrix &A,
+                             real_t beta,  const HypreParMatrix &B);
+
 /** Returns the matrix @a A * @a B. Returned matrix does not necessarily own
     row or column starts unless the bool @a own_matrix is set to true. */
 HypreParMatrix * ParMult(const HypreParMatrix *A, const HypreParMatrix *B,

@@ -26,6 +26,11 @@ GPU computing
   the diagonal entry first in the rows of a square product on the GPU, and
   FNorm sums on the device.
 
+- Added AddLowMemory(alpha, A, beta, B) for HypreParMatrix: the same matrix
+  as Add(), entry for entry, but on the GPU it merges the rows in place in the
+  result instead of using the triplet workspace of hypre's device sum (about
+  32 bytes per entry of A and B).
+
 - Full assembly (ElementRestriction::FillJAndData) gives every entry a fixed
   place in its row, so on device and OpenMP backends the assembled matrix no
   longer depends on the order in which threads run.

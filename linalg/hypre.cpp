@@ -18,10 +18,12 @@
 #include "../general/forall.hpp"
 #include "../general/scan.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <iomanip>
 #include <cmath>
 #include <cstdlib>
+#include <vector>
 
 using namespace std;
 
@@ -3460,6 +3462,278 @@ HypreParMatrix * ParAdd(const HypreParMatrix *A, const HypreParMatrix *B)
 }
 
 #endif
+
+#if defined(HYPRE_USING_GPU) && (MFEM_HYPRE_VERSION >= 23100)
+namespace internal
+{
+
+/** The product @a a * @a b rounded on its own: on the device the compiler may
+    not contract it with a following addition into a fused multiply-add. hypre's
+    device sum scales A and B in a kernel of their own before it adds them. */
+MFEM_HOST_DEVICE static inline real_t MultiplyRounded(real_t a, real_t b)
+{
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#ifdef MFEM_USE_SINGLE
+   return __fmul_rn(a, b);
+#else
+   return __dmul_rn(a, b);
+#endif
+#else
+   return a * b;
+#endif
+}
+
+/** A CSR block of A or B in C = alpha*A + beta*B: column k of the block is
+    column to_C[k] of the block of C (with to_C == nullptr, column k). A block
+    with no entries may have no row offsets (hypre skips them): I is then
+    nullptr. */
+struct AddendBlock
+{
+   const HYPRE_Int *I, *J, *to_C;
+   const real_t *data;
+   HYPRE_Int nnz;
+
+   AddendBlock(const hypre_CSRMatrix *M, const HYPRE_Int *M_to_C)
+      : I(hypre_CSRMatrixNumNonzeros(M) > 0 ? hypre_CSRMatrixI(M) : nullptr),
+        J(hypre_CSRMatrixJ(M)), to_C(M_to_C), data(hypre_CSRMatrixData(M)),
+        nnz(hypre_CSRMatrixNumNonzeros(M)) { }
+
+   /// The column of C of entry @a k
+   MFEM_HOST_DEVICE HYPRE_Int Column(HYPRE_Int k) const
+   { return to_C ? to_C[J[k]] : J[k]; }
+};
+
+/** Returns the CSR block of alpha*A + beta*B with @a nrows rows and @a ncols
+    columns, allocated in hypre's memory space: rows sorted by column, entries
+    in the same column summed. One thread per row counts the entries of the
+    row of C, a scan gives the row offsets, and one thread per row then merges
+    the row of A and the row of B into its place in C and sorts it there by
+    insertion (rows of finite element matrices are short). */
+static hypre_CSRMatrix *CSRBlockAddLowMemory(real_t alpha,
+                                             const AddendBlock &a,
+                                             real_t beta,
+                                             const AddendBlock &b,
+                                             HYPRE_Int nrows, HYPRE_Int ncols)
+{
+   const HYPRE_MemoryLocation hypre_ml = GetHypreMemoryLocation();
+   hypre_CSRMatrix *C = hypre_CSRMatrixCreate(nrows, ncols, 0);
+   hypre_CSRMatrixMemoryLocation(C) = hypre_ml;
+   HYPRE_Int *C_I = mfem_hypre_CTAlloc(HYPRE_Int, nrows + 1);
+   hypre_CSRMatrixI(C) = C_I;
+   if (nrows == 0 || a.nnz + b.nnz == 0) { return C; }
+
+   const AddendBlock A = a, B = b;
+
+   // Entry counts: the entries of A's and B's rows whose column no earlier
+   // entry of the two rows has, written to C_I[1..nrows]
+   mfem::hypre_forall(nrows, [=] MFEM_HOST_DEVICE (int i)
+   {
+      const HYPRE_Int A_begin = A.I ? A.I[i] : 0;
+      const HYPRE_Int A_end = A.I ? A.I[i+1] : 0;
+      const HYPRE_Int B_begin = B.I ? B.I[i] : 0;
+      const HYPRE_Int B_end = B.I ? B.I[i+1] : 0;
+      HYPRE_Int count = 0;
+      for (HYPRE_Int k = A_begin; k < A_end; k++)
+      {
+         const HYPRE_Int col = A.Column(k);
+         bool found = false;
+         for (HYPRE_Int m = A_begin; m < k && !found; m++)
+         {
+            found = (A.Column(m) == col);
+         }
+         count += found ? 0 : 1;
+      }
+      for (HYPRE_Int k = B_begin; k < B_end; k++)
+      {
+         const HYPRE_Int col = B.Column(k);
+         bool found = false;
+         for (HYPRE_Int m = A_begin; m < A_end && !found; m++)
+         {
+            found = (A.Column(m) == col);
+         }
+         for (HYPRE_Int m = B_begin; m < k && !found; m++)
+         {
+            found = (B.Column(m) == col);
+         }
+         count += found ? 0 : 1;
+      }
+      C_I[i+1] = count;
+   });
+   // In place, as in ParCSRMatrixEliminateAAe()
+   InclusiveScan(HypreUsingGPU(), C_I + 1, C_I + 1, nrows);
+   HYPRE_Int nnz;
+   hypre_TMemcpy(&nnz, C_I + nrows, HYPRE_Int, 1, HYPRE_MEMORY_HOST, hypre_ml);
+   hypre_CSRMatrixNumNonzeros(C) = nnz;
+
+   HYPRE_Int *C_J = mfem_hypre_TAlloc(HYPRE_Int, nnz);
+   real_t *C_data = mfem_hypre_TAlloc(real_t, nnz);
+   hypre_CSRMatrixJ(C) = C_J;
+   hypre_CSRMatrixData(C) = C_data;
+   mfem::hypre_forall(nrows, [=] MFEM_HOST_DEVICE (int i)
+   {
+      HYPRE_Int *cols = C_J + C_I[i];
+      real_t *vals = C_data + C_I[i];
+      HYPRE_Int n = 0;
+      // Adds the scaled entry v in column col to the row of C
+      auto add = [&](HYPRE_Int col, real_t v)
+      {
+         HYPRE_Int p = 0;
+         while (p < n && cols[p] != col) { p++; }
+         if (p < n) { vals[p] += v; return; }
+         cols[n] = col;
+         vals[n] = v;
+         n++;
+      };
+      if (A.I)
+      {
+         for (HYPRE_Int k = A.I[i]; k < A.I[i+1]; k++)
+         {
+            add(A.Column(k), MultiplyRounded(alpha, A.data[k]));
+         }
+      }
+      if (B.I)
+      {
+         for (HYPRE_Int k = B.I[i]; k < B.I[i+1]; k++)
+         {
+            add(B.Column(k), MultiplyRounded(beta, B.data[k]));
+         }
+      }
+      // The columns are distinct: any sort gives the order of hypre's
+      for (HYPRE_Int p = 1; p < n; p++)
+      {
+         const HYPRE_Int col = cols[p];
+         const real_t v = vals[p];
+         HYPRE_Int q = p - 1;
+         for (; q >= 0 && cols[q] > col; q--)
+         {
+            cols[q+1] = cols[q];
+            vals[q+1] = vals[q];
+         }
+         cols[q+1] = col;
+         vals[q+1] = v;
+      }
+   });
+   return C;
+}
+
+} // namespace internal
+#endif // HYPRE_USING_GPU && MFEM_HYPRE_VERSION >= 23100
+
+HypreParMatrix *AddLowMemory(real_t alpha, const HypreParMatrix &A,
+                             real_t beta,  const HypreParMatrix &B)
+{
+#if defined(HYPRE_USING_GPU) && (MFEM_HYPRE_VERSION >= 23100)
+   // The scan of the row offsets runs on MFEM's device
+   if (!HypreUsingGPU() ||
+       !Device::Allows(Backend::CUDA_MASK | Backend::HIP_MASK))
+   {
+      return Add(alpha, A, beta, B);
+   }
+   HypreReadIfMoved(A);
+   HypreReadIfMoved(B);
+   hypre_ParCSRMatrix *a = A;
+   hypre_ParCSRMatrix *b = B;
+   const hypre_CSRMatrix *A_diag = hypre_ParCSRMatrixDiag(a);
+   const hypre_CSRMatrix *B_diag = hypre_ParCSRMatrixDiag(b);
+   const hypre_CSRMatrix *A_offd = hypre_ParCSRMatrixOffd(a);
+   const hypre_CSRMatrix *B_offd = hypre_ParCSRMatrixOffd(b);
+   const HYPRE_Int nrows = hypre_CSRMatrixNumRows(A_diag);
+   MFEM_VERIFY(hypre_CSRMatrixNumRows(B_diag) == nrows &&
+               hypre_CSRMatrixNumCols(B_diag) ==
+               hypre_CSRMatrixNumCols(A_diag) &&
+               A.GetGlobalNumRows() == B.GetGlobalNumRows() &&
+               A.GetGlobalNumCols() == B.GetGlobalNumCols(),
+               "A and B must have the same row and column partitions");
+
+   using internal::AddendBlock;
+   hypre_CSRMatrix *C_diag =
+      internal::CSRBlockAddLowMemory(alpha, AddendBlock(A_diag, nullptr),
+                                     beta, AddendBlock(B_diag, nullptr),
+                                     nrows, hypre_CSRMatrixNumCols(A_diag));
+
+   // The offd column map of C is the sorted union of those of A and B, as in
+   // hypre; on one rank hypre leaves the offd block empty, with no columns
+   int num_procs;
+   MPI_Comm_size(A.GetComm(), &num_procs);
+   std::vector<HYPRE_BigInt> col_map_C;
+   hypre_CSRMatrix *C_offd;
+   if (num_procs > 1)
+   {
+      const HYPRE_Int ncols_A = hypre_CSRMatrixNumCols(A_offd);
+      const HYPRE_Int ncols_B = hypre_CSRMatrixNumCols(B_offd);
+      const HYPRE_BigInt *col_map_A = hypre_ParCSRMatrixColMapOffd(a);
+      const HYPRE_BigInt *col_map_B = hypre_ParCSRMatrixColMapOffd(b);
+      col_map_C.assign(col_map_A, col_map_A + ncols_A);
+      col_map_C.insert(col_map_C.end(), col_map_B, col_map_B + ncols_B);
+      std::sort(col_map_C.begin(), col_map_C.end());
+      col_map_C.erase(std::unique(col_map_C.begin(), col_map_C.end()),
+                      col_map_C.end());
+      auto offd_to_C = [&](const HYPRE_BigInt *col_map, HYPRE_Int ncols)
+      {
+         Array<HYPRE_Int> to_C(ncols);
+         for (HYPRE_Int j = 0; j < ncols; j++)
+         {
+            to_C[j] = (HYPRE_Int)(std::lower_bound(col_map_C.begin(),
+                                                   col_map_C.end(),
+                                                   col_map[j]) -
+                                  col_map_C.begin());
+         }
+         return to_C;
+      };
+      const Array<HYPRE_Int> A_to_C = offd_to_C(col_map_A, ncols_A);
+      const Array<HYPRE_Int> B_to_C = offd_to_C(col_map_B, ncols_B);
+
+      const MemoryClass hypre_mc = GetHypreForallMemoryClass();
+      const HYPRE_Int *d_A_to_C = A_to_C.GetMemory().Read(hypre_mc, ncols_A);
+      const HYPRE_Int *d_B_to_C = B_to_C.GetMemory().Read(hypre_mc, ncols_B);
+      const AddendBlock A_offd_block(A_offd, d_A_to_C);
+      const AddendBlock B_offd_block(B_offd, d_B_to_C);
+      C_offd = internal::CSRBlockAddLowMemory(alpha, A_offd_block,
+                                              beta, B_offd_block, nrows,
+                                              (HYPRE_Int) col_map_C.size());
+      // A_to_C and B_to_C are freed on return
+      MFEM_DEVICE_SYNC;
+   }
+   else
+   {
+      C_offd = hypre_CSRMatrixCreate(nrows, 0, 0);
+      hypre_CSRMatrixInitialize_v2(C_offd, 0, GetHypreMemoryLocation());
+   }
+
+   const HYPRE_Int ncols_offd_C = (HYPRE_Int) col_map_C.size();
+   hypre_ParCSRMatrix *C =
+      hypre_ParCSRMatrixCreate(A.GetComm(), A.GetGlobalNumRows(),
+                               A.GetGlobalNumCols(),
+                               hypre_ParCSRMatrixRowStarts(a),
+                               hypre_ParCSRMatrixColStarts(a), ncols_offd_C,
+                               hypre_CSRMatrixNumNonzeros(C_diag),
+                               hypre_CSRMatrixNumNonzeros(C_offd));
+   hypre_CSRMatrixDestroy(hypre_ParCSRMatrixDiag(C));
+   hypre_CSRMatrixDestroy(hypre_ParCSRMatrixOffd(C));
+   hypre_ParCSRMatrixDiag(C) = C_diag;
+   hypre_ParCSRMatrixOffd(C) = C_offd;
+   if (ncols_offd_C > 0)
+   {
+      hypre_ParCSRMatrixColMapOffd(C) =
+         mfem_hypre_TAlloc_host(HYPRE_BigInt, ncols_offd_C);
+      std::copy(col_map_C.begin(), col_map_C.end(),
+                hypre_ParCSRMatrixColMapOffd(C));
+      hypre_ParCSRMatrixDeviceColMapOffd(C) =
+         mfem_hypre_TAlloc(HYPRE_BigInt, ncols_offd_C);
+      hypre_TMemcpy(hypre_ParCSRMatrixDeviceColMapOffd(C), col_map_C.data(),
+                    HYPRE_BigInt, ncols_offd_C, GetHypreMemoryLocation(),
+                    HYPRE_MEMORY_HOST);
+   }
+   hypre_ParCSRMatrixSetNumNonzeros(C);
+   hypre_ParCSRMatrixDNumNonzeros(C) =
+      (HYPRE_Real) hypre_ParCSRMatrixNumNonzeros(C);
+   hypre_MatvecCommPkgCreate(C);
+
+   return new HypreParMatrix(C);
+#else
+   return Add(alpha, A, beta, B);
+#endif
+}
 
 HypreParMatrix * ParMult(const HypreParMatrix *A, const HypreParMatrix *B,
                          bool own_matrix)

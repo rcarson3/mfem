@@ -632,6 +632,110 @@ TEST_CASE("HypreParMatrix eliminations match the host", "[Parallel], [GPU]")
    }
 }
 
+// A square matrix with the row and column partitions of A: in the rows whose
+// global index i has i % 2 == parity, an entry in column (i + shift) mod N
+// (with N the global size) and, when i % 3 == 0, one on the diagonal. Other
+// rows are empty; the shifted columns are owned by other ranks.
+static HypreParMatrix *ShiftMatrix(HypreParMatrix &A, HYPRE_BigInt shift,
+                                   int parity)
+{
+   const HYPRE_BigInt N = A.GetGlobalNumRows();
+   const HYPRE_BigInt first = A.RowPart()[0];
+   const int nrows = A.Height();
+   Array<int> I(nrows + 1);
+   Array<HYPRE_BigInt> J;
+   Array<real_t> data;
+   I[0] = 0;
+   for (int r = 0; r < nrows; r++)
+   {
+      const HYPRE_BigInt i = first + r;
+      if (i % 2 == parity)
+      {
+         J.Append((i + shift) % N);
+         data.Append(1.0 + 0.1 * (real_t) i);
+         if (i % 3 == 0)
+         {
+            J.Append(i);
+            data.Append(0.3);
+         }
+      }
+      I[r + 1] = J.Size();
+   }
+   HYPRE_BigInt row_part[2] = {A.RowPart()[0], A.RowPart()[1]};
+   HYPRE_BigInt col_part[2] = {A.ColPart()[0], A.ColPart()[1]};
+   return new HypreParMatrix(A.GetComm(), nrows, N, N, I.GetData(),
+                             J.GetData(), data.GetData(), row_part, col_part);
+}
+
+TEST_CASE("AddLowMemory matches Add", "[Parallel], [GPU]")
+{
+   const int order = GENERATE(1, 2);
+   const auto coeffs = GENERATE(std::make_pair(1.0, 1.0),
+                                std::make_pair(0.7, -3.3));
+   const real_t alpha = coeffs.first, beta = coeffs.second;
+   CAPTURE(order, alpha, beta);
+
+   Mesh smesh = Mesh::MakeCartesian3D(4, 3, 3, Element::HEXAHEDRON);
+   ParMesh mesh(MPI_COMM_WORLD, smesh);
+   smesh.Clear();
+   H1_FECollection fec(order, 3);
+   ParFiniteElementSpace fes(&mesh, &fec);
+   std::unique_ptr<HypreParMatrix> K(DiffusionMassMatrix(fes));
+   const HYPRE_BigInt N = K->GetGlobalNumRows();
+
+   // C = alpha A + beta B, compared with Add() exactly, then applied
+   auto check = [&](HypreParMatrix &A, HypreParMatrix &B)
+   {
+      std::unique_ptr<HypreParMatrix> C_ref(Add(alpha, A, beta, B));
+      std::unique_ptr<HypreParMatrix> C(AddLowMemory(alpha, A, beta, B));
+      REQUIRE(CountDifferences(*C, *C_ref) == 0);
+      REQUIRE(C->NNZ() == C_ref->NNZ());
+
+      Vector x(A.Width()), y(A.Height()), y_ref(A.Height());
+      x.UseDevice(true);
+      y.UseDevice(true);
+      y_ref.UseDevice(true);
+      x.Randomize(1);
+      A.Mult(alpha, x, 0.0, y_ref);
+      B.Mult(beta, x, 1.0, y_ref);
+      C->Mult(x, y);
+      y -= y_ref;
+      REQUIRE(y.Normlinf() == MFEM_Approx(0.0, 1e-12 * y_ref.Normlinf()));
+   };
+
+   SECTION("A wider stencil: new entries and new offd columns")
+   {
+      std::unique_ptr<HypreParMatrix> K2(ParMult(K.get(), K.get()));
+      check(*K, *K2);
+      check(*K2, *K);
+   }
+
+   SECTION("Empty rows and columns owned by other ranks")
+   {
+      std::unique_ptr<HypreParMatrix> S0(ShiftMatrix(*K, N / 2 + 1, 0));
+      std::unique_ptr<HypreParMatrix> S1(ShiftMatrix(*K, N / 3 + 2, 1));
+      check(*K, *S0);
+      check(*S0, *K);
+      // Rows of C from A only or from B only
+      check(*S0, *S1);
+      // Every row of C empty in one block
+      std::unique_ptr<HypreParMatrix> Z(ShiftMatrix(*K, 0, 2));
+      check(*Z, *S1);
+      check(*Z, *Z);
+   }
+
+   SECTION("After a host access")
+   {
+      std::unique_ptr<HypreParMatrix> S0(ShiftMatrix(*K, N / 2 + 1, 0));
+      K->HostRead();
+      S0->HostRead();
+      std::unique_ptr<HypreParMatrix> C(AddLowMemory(alpha, *K, beta, *S0));
+      REQUIRE(InHypreMemory(*K));
+      REQUIRE(InHypreMemory(*S0));
+      check(*K, *S0);
+   }
+}
+
 TEST_CASE("HypreParMatrix eliminations on ranks without rows",
           "[Parallel], [GPU]")
 {
