@@ -340,7 +340,10 @@ void SuperLUSolver::Init(MPI_Comm comm)
    optionsPtr_         = new superlu_dist_options_t;
    ScalePermstructPtr_ = new ScalePermstruct_t;
    LUstructPtr_        = new LUstruct_t;
-   SOLVEstructPtr_     = new SOLVEstruct_t;
+   // Value-initialized: a SuperLU_DIST GPU build (GPU_ACC) frees the solve's device
+   // arrays at every refactorization, also when it never allocated them (no GPU
+   // triangular solve, SUPERLU_ACC_SOLVE unset); null pointers make that a no-op
+   SOLVEstructPtr_     = new SOLVEstruct_t();
 
    // Initialize process grid
 #if SUPERLU_DIST_MAJOR_VERSION > 7 || \
